@@ -1,0 +1,219 @@
+# ============================================================================
+#  OSai — agente de IA de WhatsApp de Open Support
+#
+#  Define los CUATRO servicios que componen el sistema:
+#
+#    hermes    el agente (el cerebro): personalidad, skills y memoria
+#    ingress   el portero: valida la firma, deduplica, filtra y ENCOLA
+#    worker    el que trabaja: saca de la cola, pide la respuesta y la envía
+#    redis     la cola persistente y la memoria de corto plazo
+#
+#  RECORRIDO DE UN MENSAJE
+#    Zernio → Traefik → ingress → (cola en Redis) → worker → Hermes → Zernio → cliente
+#
+#  El portero NO contesta: solo apunta el trabajo y responde «recibido». Si el
+#  contenedor se reiniciara a mitad, el mensaje del cliente seguiría a salvo en la
+#  cola. El que contesta es el worker. Ver docs/ARQUITECTURA.md.
+#
+#  ENDURECIMIENTO (aplicado el 2026-12-12)
+#    · security_opt: no-new-privileges  → bloquea la escalada por binarios setuid
+#    · cap_drop: ALL + cap_add mínimo   → fuera SYS_ADMIN, SYS_PTRACE, SYS_MODULE,
+#      NET_RAW, NET_BIND_SERVICE, MKNOD, SYS_CHROOT, AUDIT_WRITE, SETPCAP, SETFCAP
+#    · límites de CPU y memoria en los cuatro servicios
+#    · rotación de registros             → sin ella, Docker acumula líneas hasta
+#      llenar el disco (ver el bloque `x-rotacion-logs` más abajo)
+#
+#  PARA DESPLEGAR
+#    Usa ./desplegar.sh — copia el código, reconstruye y anota qué versión quedó.
+#    No edites este archivo directamente en el servidor: quedaría fuera del control
+#    de versiones y nadie sabría qué está corriendo.
+# ============================================================================
+name: OSai
+
+# Rotación de logs, común a los cuatro servicios.
+# El driver `json-file` de Docker NO rota por defecto: sin `max-size`, cada línea escrita
+# se acumula en /var/lib/docker/containers/<id>/<id>-json.log hasta llenar el disco.
+x-rotacion-logs: &rotacion
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "5"
+
+services:
+
+  # ───────────────────────────────────────────────────────────────────────────
+  # Hermes — el cerebro (agente, skills, memoria, tools)
+  # ───────────────────────────────────────────────────────────────────────────
+  hermes:
+    image: nousresearch/hermes-agent:latest   # TODO: fijar versión para reproducibilidad
+    container_name: hermes-osai
+    command: gateway run
+    restart: unless-stopped
+    logging: *rotacion
+    env_file:
+      - .env
+    environment:
+      TZ: "America/La_Paz"
+      HERMES_UID: ${HERMES_UID}
+      HERMES_GID: ${HERMES_GID}
+      HERMES_DASHBOARD: "1"
+      # La superficie que consume el ingress. Por defecto es 127.0.0.1 → invisible entre contenedores.
+      API_SERVER_HOST: "0.0.0.0"
+      API_SERVER_PORT: "8642"
+      # API_SERVER_KEY ya vive en ./data/.env: Hermes lo lee solo, no hay que duplicarlo.
+    ports:
+      - "127.0.0.1:9119:9119"   # dashboard, solo por túnel SSH
+    networks:
+      - default
+    volumes:
+      - ./data:/opt/data
+    # s6-overlay necesita root dentro del contenedor; se le devuelven solo las
+    # capacidades imprescindibles (escribir en ./data, que pertenece a uid 1000,
+    # y gestionar procesos hijos). Nada de SYS_ADMIN/SYS_PTRACE/NET_RAW.
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+      - FSETID
+      - KILL
+      - SETGID
+      - SETUID
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8642/health || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 60s
+    deploy:
+      resources:
+        limits:
+          memory: 4G
+          cpus: "2.0"
+
+  # ───────────────────────────────────────────────────────────────────────────
+  # Ingress — puente Zernio ↔ Hermes (firma, dedupe, clave de conversación)
+  # Corre como usuario no privilegiado `app` (uid 10001): no necesita NINGUNA
+  # capacidad, así que se le quitan todas.
+  # ───────────────────────────────────────────────────────────────────────────
+  ingress:
+    build: ./ingress
+    container_name: hermes-osai-ingress
+    restart: unless-stopped
+    logging: *rotacion
+    env_file:
+      - .env
+      - ./data/.env      # reutiliza API_SERVER_KEY / OPENROUTER_API_KEY que Hermes ya tiene
+    environment:
+      TZ: "America/La_Paz"
+      HERMES_API_URL: "http://hermes:8642/v1"     # nombre de servicio en la red de Docker
+      HERMES_MODEL: "hermes-agent"
+      REDIS_URL: "redis://redis:6379/0"
+      ZERNIO_API_URL: "https://api.zernio.com"    # API v2
+      ZERNIO_SEND_PATH: "/messages"               # POST /v2/messages
+    networks:
+      - default
+      - inverseproxy_shared
+    depends_on:
+      hermes:
+        condition: service_healthy
+      redis:
+        condition: service_started
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+          cpus: "1.0"
+    labels:
+      - "traefik.enable=true"
+      - "traefik.docker.network=inverseproxy_shared"
+      - "traefik.http.routers.osai-webhooks.rule=Host(`webhooks.opensupport.com.bo`)"
+      - "traefik.http.routers.osai-webhooks.entrypoints=web-main"
+      - "traefik.http.routers.osai-webhooks.tls=true"
+      - "traefik.http.routers.osai-webhooks.tls.certresolver=letsencrypt"
+      - "traefik.http.services.osai-webhooks.loadbalancer.server.port=8000"
+
+  # ───────────────────────────────────────────────────────────────────────────
+  # Worker — consume la cola duradera y corre el turno del agente
+  # Misma imagen que el ingress, otro comando. NO se expone a ninguna red pública:
+  # solo necesita hablar con Redis y con Hermes. Sin `inverseproxy_shared`.
+  # ───────────────────────────────────────────────────────────────────────────
+  worker:
+    build: ./ingress
+    container_name: hermes-osai-worker
+    restart: unless-stopped
+    logging: *rotacion
+    command: ["python", "worker.py"]
+    env_file:
+      - .env
+      - ./data/.env
+    environment:
+      TZ: "America/La_Paz"
+      HERMES_API_URL: "http://hermes:8642/v1"
+      HERMES_MODEL: "hermes-agent"
+      REDIS_URL: "redis://redis:6379/0"
+      ZERNIO_API_URL: "https://api.zernio.com"
+      ZERNIO_SEND_PATH: "/messages"
+    networks:
+      - default
+    depends_on:
+      hermes:
+        condition: service_healthy
+      redis:
+        condition: service_started
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    healthcheck:
+      test: ["CMD", "python", "worker.py", "--health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 20s
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+          cpus: "1.0"
+
+  # ───────────────────────────────────────────────────────────────────────────
+  # Redis — dedupe (SETNX), marcas de estado y cola de trabajo (streams)
+  # La imagen usa gosu para bajar al usuario `redis`: conserva solo CHOWN/SETUID/
+  # SETGID, que es lo que ese paso necesita.
+  # ───────────────────────────────────────────────────────────────────────────
+  redis:
+    image: redis:7-alpine
+    container_name: hermes-osai-redis
+    restart: unless-stopped
+    logging: *rotacion
+    command: ["redis-server", "--save", "60", "1"]
+    volumes:
+      - ./redis-data:/data
+    networks:
+      - default
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - SETGID
+      - SETUID
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+          cpus: "0.5"
+
+networks:
+  default:
+  inverseproxy_shared:
+    external: true

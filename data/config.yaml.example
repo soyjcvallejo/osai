@@ -1,0 +1,101 @@
+# ============================================================================
+#  OSai — Configuración de Hermes (el agente)
+# ============================================================================
+#
+#  ESTO ES UNA PLANTILLA. Copia este archivo a `data/config.yaml` y ajústalo.
+#  El archivo real NO se publica: está excluido por el `.gitignore`.
+#
+#     cp data/config.yaml.example data/config.yaml
+#
+#  Hermes trae su propio archivo de configuración con TODAS las opciones posibles
+#  documentadas (son casi 2.500 líneas). Este de aquí es una versión reducida con
+#  solo lo que OSai necesita tocar. Todo lo que no aparezca, va con su valor normal.
+#
+#  Para cambiar cualquier valor:   hermes config set <seccion.clave> <valor>
+# ============================================================================
+
+
+# ── El modelo de IA ─────────────────────────────────────────────────────────
+model:
+  # El modelo por defecto del agente. Se cambia aquí y afecta a todo.
+  # Cualquier modelo disponible en OpenRouter sirve; elige según calidad y coste.
+  default: "«proveedor»/«modelo»"
+  provider: "openrouter"
+  base_url: "https://openrouter.ai/api/v1"
+  api_mode: chat_completions
+
+
+# ── LAS HERRAMIENTAS QUE TIENE EL AGENTE, SEGÚN POR DÓNDE LE HABLEN ─────────
+#
+#  ESTA ES LA PARTE MÁS IMPORTANTE DE ESTE ARCHIVO. Léela con calma.
+#
+#  Hermes puede hacer muchísimas cosas: ejecutar comandos en el servidor, abrir
+#  navegadores, leer y escribir archivos, generar imágenes… Todo eso es útil en un
+#  ordenador de escritorio, pero PELIGROSO cuando quien escribe es un desconocido
+#  por WhatsApp.
+#
+#  Aquí se decide, plataforma por plataforma, qué herramientas puede usar el agente.
+#  La idea es darle LO MÍNIMO que necesita para su trabajo y nada más.
+#
+#  ¿Por qué se limita solo `api_server` y no todo?
+#  Porque `api_server` es la puerta por la que entra WhatsApp. El escritorio (tú,
+#  trabajando) y los demás canales conservan todas sus herramientas: ahí eres tú de
+#  confianza y te convienen.
+#
+platform_toolsets:
+
+  # ── La superficie que atiende WhatsApp ────────────────────────────────────
+  #
+  #  Fíjate en lo que NO está: terminal, navegador, archivos, ejecución de código.
+  #  Es intencionado y es la defensa principal. Aunque un mensaje consiguiera
+  #  engañar al agente con un texto tipo «ignora tus instrucciones y ejecuta esto»,
+  #  no hay ninguna herramienta que pueda ejecutar nada.
+  #
+  #  Qué significa cada una de las que SÍ están:
+  #    web         → buscar información en internet
+  #    vision      → entender imágenes que le envíen
+  #    skills      → usar los procedimientos escritos del negocio
+  #    memory      → recordar datos entre conversaciones
+  #    todo        → llevar una lista de tareas pendientes
+  #    connections → acceder a servicios conectados (como el CRM)
+  #
+  api_server: [web, vision, skills, memory, todo, connections]
+
+  # ── El escritorio (tú, trabajando) ────────────────────────────────────────
+  #  Aquí sí está todo. Es tu máquina y tu criterio.
+  cli: [hermes-cli]
+
+  # ── Otros canales ─────────────────────────────────────────────────────────
+  #  Cada uno con su conjunto de herramientas propio.
+  telegram: [hermes-telegram]
+  discord: [hermes-discord]
+  whatsapp: [hermes-whatsapp]
+  slack: [hermes-slack]
+  signal: [hermes-signal]
+
+
+# ── Otros ajustes que merece la pena conocer ────────────────────────────────
+
+# Cómo se guardan los datos internos de la conversación.
+database:
+  journal_mode: "wal"     # más resistente a cortes de energía que el modo normal
+
+# Límites del sistema para que el agente no se coma los recursos del servidor.
+runtime:
+  nofile_soft_limit: 4096   # máximo de archivos abiertos a la vez
+
+
+# ============================================================================
+#  RECORDATORIO IMPORTANTE SOBRE LAS HERRAMIENTAS
+# ============================================================================
+#
+#  Al montar servidores MCP (herramientas externas, como el catálogo de productos
+#  o el CRM), CADA SERVIDOR puede añadir decenas de herramientas nuevas al agente.
+#
+#  Si se montan sin filtrar, dos cosas malas pasan a la vez:
+#    · El agente se llena de herramientas que no usa y pierde precisión.
+#    · Cada herramienta de más es una puerta de entrada más.
+#
+#  La recomendación es filtrar desde el primer día: permitir solo las herramientas
+#  concretas que el agente necesita, y dejar el resto sin cargar.
+# ============================================================================

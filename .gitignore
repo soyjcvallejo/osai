@@ -1,0 +1,118 @@
+# ============================================================================
+#  OSai — Qué se publica y qué no
+# ============================================================================
+#
+#  LEE ESTO ANTES DE TOCAR NADA.
+#
+#  Este archivo usa la estrategia de LISTA BLANCA: primero se prohíbe
+#  absolutamente todo, y después se permite, uno a uno, lo que sí queremos
+#  publicar.
+#
+#  ¿Por qué así y no al revés?
+#    Con una lista negra (prohibir lo malo), el día que se te olvide una línea
+#    publicas una clave de API y NO TE ENTERAS hasta que ya está en internet.
+#    Con una lista blanca, el día que se te olvide una línea, como mucho un
+#    archivo no se sube — y eso se ve enseguida con `git status`.
+#
+#    El modo de fallo seguro es el que se nota.
+#
+#  REGLA PRÁCTICA: si dudas si algo debe publicarse, va fuera. Añadirlo después
+#  es trivial; retirarlo de internet, no.
+#
+# ============================================================================
+
+
+# ── 1. Prohibir absolutamente todo ──────────────────────────────────────────
+#
+#  A partir de aquí, git ignora cada archivo del proyecto.
+#
+*
+
+# ── 2. Volver a permitir ENTRAR en los directorios ──────────────────────────
+#
+#  Esta línea parece un detalle y es imprescindible. Git no desciende a un
+#  directorio que está excluido, así que si `ingress/` queda prohibido, una
+#  regla como `!ingress/main.py` NO FUNCIONA: git ni siquiera mira dentro.
+#
+#  Con `!*/` los directorios vuelven a ser visitables, y las líneas siguientes
+#  pueden rescatar archivos concretos de dentro.
+#
+!*/
+
+
+# ── 3. LA LISTA BLANCA ──────────────────────────────────────────────────────
+#
+#  Todo lo que queremos publicar, uno por uno. Si añades un archivo nuevo al
+#  proyecto y no aparece en `git status`, es que le falta su línea aquí.
+#
+#  ⚠ OJO CON LAS BARRAS INICIALES. Un patrón SIN barra —`!README.md`— coincide
+#  en CUALQUIER nivel del árbol: también con `data/plugins/algo/README.md`.
+#  Por eso los archivos sueltos van anclados a la raíz con `/` delante.
+#  Esto ya nos mordió una vez: sin las barras se colaban README y LICENSE de
+#  dentro de `data/`.
+
+# --- Metadatos del repositorio (anclados a la raíz) ---
+!/.gitignore
+!/README.md
+!/LICENSE
+!/docker-compose.yml
+!/desplegar.sh
+!/.env.example
+
+# --- El código ---
+!ingress/
+!ingress/**
+
+# --- La documentación y las pruebas ---
+!docs/
+!docs/**
+!tests/
+!tests/**
+
+# --- Las plantillas de configuración ---
+#
+#  `data/` NO se publica —ahí viven las conversaciones de los clientes, las
+#  credenciales y la memoria del agente—. Lo único que sale de dentro son estas
+#  tres plantillas, que documentan QUÉ hay que configurar sin revelar NINGÚN
+#  valor real.
+#
+!data/.env.example
+!data/SOUL.md.example
+!data/config.yaml.example
+
+
+# ── 4. Volver a EXCLUIR lo que no queremos ni dentro de lo permitido ────────
+#
+#  Las reglas de arriba abren directorios enteros (`ingress/**`, `docs/**`…).
+#  Eso está bien, pero arrastra también lo que se genere solo y no debe
+#  publicarse. Estas líneas van AL FINAL a propósito: en git gana la última
+#  regla que coincide.
+#
+**/__pycache__/
+*.pyc
+*.pyo
+.DS_Store
+*.swp
+*~
+
+
+# ============================================================================
+#  LO QUE QUEDA FUERA (y por qué)
+# ============================================================================
+#
+#  No hace falta escribirlo —`*` ya lo excluye todo— pero conviene tenerlo
+#  presente, porque son las cosas que NO queremos publicar nunca:
+#
+#    .env, data/.env          Claves de API, tokens de Telegram, secretos
+#    data/SOUL.md             La personalidad del agente: el prompt del sistema
+#    data/config.yaml         La configuración real del despliegue
+#    data/state.db            LAS CONVERSACIONES DE LOS CLIENTES
+#    data/auth.json           Credenciales de servicios conectados
+#    data/credentials/        Idem
+#    data/memories/           Lo que el agente ha aprendido sobre el negocio
+#    data/skills/             Las habilidades del agente
+#    data/.bash_history       El historial de comandos del servidor
+#    redis-data/              Volcado de la cola de trabajo
+#    .desplegado              Estado de la máquina, no código
+#
+# ============================================================================

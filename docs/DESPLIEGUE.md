@@ -1,0 +1,281 @@
+# Despliegue paso a paso
+
+Cómo poner esto en marcha desde cero en un servidor Linux.
+
+Está escrito para poder seguirlo sin ser experto en Docker. Si algo no cuadra con tu
+servidor, la explicación de qué hace cada comando está justo debajo.
+
+---
+
+## Antes de empezar
+
+**Qué necesitas:**
+
+- Un servidor Linux con Docker y Docker Compose instalados. Sirve uno modesto: con
+  4 núcleos y 8 GB de memoria va sobrado.
+- Un dominio o subdominio apuntando a la IP del servidor, para el webhook.
+- Una cuenta en Zernio con el canal de WhatsApp conectado.
+- Una clave de OpenRouter (o del proveedor de modelos que prefieras).
+- Un bot de Telegram, si quieres recibir los avisos de derivación.
+
+**Qué vas a montar:** cuatro contenedores que ocupan poco más de 5 GB de memoria
+entre todos, y que caben en unos 2 GB de disco.
+
+---
+
+## Paso 1 — Traer el proyecto
+
+```bash
+git clone <este-repositorio> osai
+cd osai
+```
+
+---
+
+## Paso 2 — Configurar los secretos
+
+El proyecto usa **dos** archivos de entorno, y conviene entender por qué:
+
+- **`.env`** (raíz) → solo lo que Docker necesita para arrancar: el UID y el GID del
+  usuario del sistema.
+- **`data/.env`** → los secretos de verdad: claves de API, tokens.
+
+```bash
+cp .env.example      .env         # UID y GID
+cp data/.env.example data/.env    # claves y tokens
+nano data/.env                    # rellena los valores
+chmod 600 data/.env               # que solo tu usuario pueda leerlo
+```
+
+Rellena estos valores:
+
+| Variable | De dónde sale |
+|---|---|
+| `API_SERVER_KEY` | Invéntatela: `openssl rand -hex 32`. Es la contraseña interna entre el portero y el agente |
+| `OPENROUTER_API_KEY` | De tu cuenta de OpenRouter |
+| `ZERNIO_API_KEY` | Del panel de Zernio, sección API |
+| `ZERNIO_V2_SECRET` | Te lo da Zernio al crear el webhook. **Empieza por `whsec_`** |
+| `TELEGRAM_BOT_TOKEN` | Te lo da el bot @BotFather de Telegram |
+| `TELEGRAM_HOME_CHANNEL` | El chat donde quieres los avisos |
+| `HERMES_UID` / `HERMES_GID` | Los sacas con `id -u` y `id -g` (van en `.env`, no en `data/.env`) |
+
+> **El error que ya cometimos una vez:** escribir `whse_` en vez de `whsec_` (sin la
+> `c`). El sistema arranca sin quejarse, pero **todas** las entregas fallan con
+> error 401 y el registro no da ninguna pista. Si algo no entra, mira esto primero.
+
+---
+
+## Paso 3 — Traer la configuración del agente
+
+```bash
+cp data/config.yaml.example data/config.yaml
+cp data/SOUL.md.example     data/SOUL.md
+```
+
+- **`config.yaml`** decide qué herramientas tiene el agente en cada canal. Viene ya
+  configurado de forma segura: el agente de WhatsApp no tiene terminal, ni navegador,
+  ni acceso a archivos. **Léelo**: es la defensa principal del sistema.
+- **`SOUL.md`** es la personalidad del agente. Ajústalo a tu negocio: cómo se llama,
+  cómo habla, qué sabe hacer y qué no. La plantilla trae los huecos marcados con
+  «comillas angulares».
+
+> **Las plantillas son documentos, no código.** Léelas antes de rellenarlas: cada
+> variable lleva explicado qué es, dónde se obtiene y por qué importa.
+
+---
+
+## Paso 4 — Preparar la red y el punto de entrada
+
+Si ya tienes Traefik funcionando en el servidor (por ejemplo, gestionando otros
+servicios), solo hay que asegurarse de que existe la red compartida:
+
+```bash
+docker network create inverseproxy_shared
+```
+
+Si no lo tienes, no pasa nada: arranca igual, y podrás probarlo en local por HTTP.
+Para producción necesitarás HTTPS, porque Zernio no entrega por HTTP sin cifrar.
+
+En `docker-compose.yml`, ajusta el dominio en las etiquetas de Traefik:
+
+```yaml
+- "traefik.http.routers.osai-webhooks.rule=Host(`tu-dominio.com`)"
+```
+
+---
+
+## Paso 5 — Arrancar
+
+```bash
+docker compose up -d --build
+```
+
+La primera vez tarda un par de minutos: descarga la imagen de Hermes (es grande) y
+construye la del portero.
+
+Comprueba que los cuatro contenedores están arriba:
+
+```bash
+docker compose ps
+```
+
+Deberías ver algo así:
+
+```
+hermes-osai           Up (healthy)
+hermes-osai-ingress   Up
+hermes-osai-worker    Up (healthy)
+hermes-osai-redis     Up
+```
+
+Si el worker no aparece como `healthy` en el primer minuto, dale tiempo: el
+healthcheck revisa que haya dejado su «pulsera de latido».
+
+---
+
+## Paso 6 — Comprobar que está vivo
+
+```bash
+curl https://tu-dominio.com/health
+```
+
+Debe responder:
+
+```json
+{"ok": true, "api": "zernio-v2", "redis": true, "secreto_configurado": true}
+```
+
+Si `secreto_configurado` sale `false`, el `ZERNIO_V2_SECRET` está mal: o falta, o no
+empieza por `whsec_`, o lo que sigue no es base64 válido. Es el fallo número uno.
+
+---
+
+## Paso 7 — Conectar Zernio
+
+En el panel de Zernio, crea un webhook con:
+
+- **Dirección:** `https://tu-dominio.com/webhooks/zernio`
+- **Versión del contenido:** 2
+
+Al crearlo, Zernio te dará el `ZERNIO_V2_SECRET`. Cópialo al `.env` y reinicia:
+
+```bash
+docker compose up -d
+```
+
+---
+
+## Paso 8 — La primera prueba real
+
+Escríbete desde un teléfono al número de WhatsApp conectado. Deberías ver, en el
+registro, el recorrido completo:
+
+```bash
+docker logs -f hermes-osai-ingress
+```
+
+```
+aceptado | WhatsApp · +591 7xxxxxxx · Tu Nombre | sesión wa:5917xxxxxxx | encolado
+```
+
+Y en el del worker:
+
+```bash
+docker logs -f hermes-osai-worker
+```
+
+```
+procesando turno | WhatsApp · +591 7xxxxxxx · Tu Nombre | wa:5917xxxxxxx
+turno hecho en 6.3s | WhatsApp · +591 7xxxxxxx · Tu Nombre
+```
+
+Si el mensaje aparece en el portero pero no en el worker, mira si Redis está bien.
+Si aparece en los dos pero no llega la respuesta al teléfono, el problema está en el
+envío por Zernio (revisa `ZERNIO_API_KEY`).
+
+---
+
+## Operación del día a día
+
+### Ver qué está pasando
+
+```bash
+# Seguir un mensaje concreto por todos los programas
+docker logs hermes-osai-ingress 2>&1 | grep <identificador>
+docker logs hermes-osai-worker  2>&1 | grep <identificador>
+```
+
+El identificador aparece entre corchetes al principio de cada línea.
+
+### Ver los mensajes que no se pudieron contestar
+
+```bash
+docker exec hermes-osai-redis redis-cli xrange osai:trabajos:fallidos - +
+```
+
+Cada entrada dice de qué cliente era, por qué falló y cuándo. **Cuando entra algo
+aquí, te avisa solo por Telegram.**
+
+### Cuántos trabajos hay pendientes
+
+```bash
+docker exec hermes-osai-redis redis-cli xlen osai:trabajos
+```
+
+---
+
+## Copias de seguridad
+
+Lo único que no se puede recuperar de un repositorio es la carpeta `data/`:
+
+```bash
+tar czf osai-respaldo-$(date +%Y%m%d).tar.gz data/
+```
+
+Contiene las conversaciones, la memoria del agente y tus secretos. **Guárdala en un
+sitio cifrado**, nunca en un repositorio.
+
+---
+
+## Actualizar el sistema
+
+```bash
+git pull
+./desplegar.sh
+```
+
+Los mensajes que estén en la cola **no se pierden**: esperan a que el worker vuelva.
+
+*(Si el repositorio vive en este mismo servidor, `git pull` solo hace falta cuando
+traes cambios desde otro sitio. Si trabajas directamente aquí, basta con
+`./desplegar.sh`.)*
+
+---
+
+## Si algo va mal
+
+| Síntoma | Causa probable |
+|---|---|
+| Todo responde `401` | El `ZERNIO_V2_SECRET` está mal (¿le falta la `c` a `whsec_`?) |
+| El portero recibe pero el worker no procesa | Redis caído: `docker compose ps` |
+| El agente no contesta nunca | El `API_SERVER_KEY` no coincide entre contenedores |
+| Los mensajes van a la cola de fallidos | Mira el aviso de Telegram: allí está el motivo exacto |
+| El worker no está `healthy` | El latido no se renueva: mira sus registros |
+| Nada entra | ¿El webhook de Zernio apunta al dominio correcto y con la versión 2? |
+
+Para investigar a fondo, sube el detalle del registro a `DEBUG` en `data/.env`:
+
+```
+LOG_LEVEL=DEBUG
+```
+
+Es seguro: los secretos salen tapados automáticamente. Recuerda bajarlo después,
+porque es muy ruidoso.
+
+Si el problema es la firma y quieres ver por qué, enciende además:
+
+```
+DIAG_FIRMA=1
+```
+
+Eso vuelca toda la información de comparación de firmas. **Apágalo cuando termines.**
