@@ -9,6 +9,10 @@ agente. No depende de plataformas cerradas de terceros para la lógica: el mensa
 entra por un servicio de mensajería, pasa por aquí, y el agente lo responde.
 
 > **Estado:** en producción desde diciembre de 2026.
+>
+> **Licencia:** AGPL-3.0-or-later — úsalo, mejóralo y gánate la vida con él. Solo no lo cierres.
+>
+> **Repositorio:** <https://github.com/soyjcvallejo/osai>
 
 ---
 
@@ -204,7 +208,7 @@ Requiere un servidor Linux con Docker. Los detalles completos están en
 
 ```bash
 # 1. Traer el proyecto
-git clone <este-repositorio>
+git clone https://github.com/soyjcvallejo/osai.git
 cd osai
 
 # 2. Crear los archivos de configuración a partir de las plantillas
