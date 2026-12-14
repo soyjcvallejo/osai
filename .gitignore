@@ -56,7 +56,6 @@
 !/README.md
 !/LICENSE
 !/docker-compose.yml
-!/desplegar.sh
 !/.env.example
 
 # --- El código ---

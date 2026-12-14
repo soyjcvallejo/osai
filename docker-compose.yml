@@ -24,9 +24,16 @@
 #      llenar el disco (ver el bloque `x-rotacion-logs` más abajo)
 #
 #  PARA DESPLEGAR
-#    Usa ./desplegar.sh — copia el código, reconstruye y anota qué versión quedó.
-#    No edites este archivo directamente en el servidor: quedaría fuera del control
-#    de versiones y nadie sabría qué está corriendo.
+#    docker compose up -d --build --wait
+#
+#  El `--wait` no es decorativo: los cuatro servicios declaran aquí abajo su
+#  comprobación de salud, así que ese comando se bloquea hasta que el sistema
+#  está de verdad funcionando y falla si alguno no llega. Sin él, `docker
+#  compose up -d` responde «hecho» en cuanto los contenedores arrancan, que no
+#  es lo mismo que «el servicio responde».
+#
+#  No edites este archivo directamente en el servidor: quedaría fuera del
+#  control de versiones y nadie sabría qué está corriendo.
 # ============================================================================
 name: OSai
 
@@ -126,6 +133,21 @@ services:
       - no-new-privileges:true
     cap_drop:
       - ALL
+    # ── Comprobación de salud ────────────────────────────────────────────────
+    # El ingress no declaraba ninguna, y es justo el servicio que atiende el
+    # webhook. Sin ella:
+    #   · `docker compose up --wait` daba por bueno el despliegue antes de que la
+    #     aplicación estuviera lista (comprobaba contenedores, no el servicio).
+    #   · Docker no lo vigilaba, así que si se quedaba colgado, nadie se enteraba.
+    #
+    # Se usa `python3` y no `curl` a propósito: la imagen no trae curl ni wget, y
+    # añadirlos engordaría la imagen para algo que Python ya resuelve.
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=5).status == 200 else 1)"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 15s
     deploy:
       resources:
         limits:
@@ -207,6 +229,15 @@ services:
       - CHOWN
       - SETGID
       - SETUID
+    # Comprobación de salud: `redis-cli ping` responde `PONG` si está bien.
+    # Sirve para dos cosas: que `--wait` no dé el despliegue por bueno antes de
+    # que la cola esté lista, y que Docker reinicie Redis solo si se cuelga.
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
     deploy:
       resources:
         limits:

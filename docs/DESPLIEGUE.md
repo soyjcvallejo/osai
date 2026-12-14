@@ -107,25 +107,29 @@ En `docker-compose.yml`, ajusta el dominio en las etiquetas de Traefik:
 ## Paso 5 — Arrancar
 
 ```bash
-docker compose up -d --build
+docker compose up -d --build --wait
 ```
 
 La primera vez tarda un par de minutos: descarga la imagen de Hermes (es grande) y
 construye la del portero.
 
-Comprueba que los cuatro contenedores están arriba:
+`--wait` bloquea hasta que los cuatro servicios están **sanos** —los cuatro declaran
+su comprobación de salud en el `docker-compose.yml`— y sale con error si alguno no
+llega. Así no hay que acordarse de comprobar a mano que arrancó de verdad.
+
+Comprueba el resultado:
 
 ```bash
 docker compose ps
 ```
 
-Deberías ver algo así:
+Deberías ver los cuatro en `healthy`:
 
 ```
 hermes-osai           Up (healthy)
-hermes-osai-ingress   Up
+hermes-osai-ingress   Up (healthy)
 hermes-osai-worker    Up (healthy)
-hermes-osai-redis     Up
+hermes-osai-redis     Up (healthy)
 ```
 
 Si el worker no aparece como `healthy` en el primer minuto, dale tiempo: el
@@ -241,14 +245,14 @@ sitio cifrado**, nunca en un repositorio.
 
 ```bash
 git pull
-./desplegar.sh
+docker compose up -d --build --wait
 ```
 
 Los mensajes que estén en la cola **no se pierden**: esperan a que el worker vuelva.
 
 *(Si el repositorio vive en este mismo servidor, `git pull` solo hace falta cuando
-traes cambios desde otro sitio. Si trabajas directamente aquí, basta con
-`./desplegar.sh`.)*
+traes cambios desde otro sitio. Si trabajas directamente aquí, basta con el
+`docker compose`.)*
 
 ---
 

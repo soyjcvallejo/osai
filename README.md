@@ -161,7 +161,6 @@ registros distintos sin saber cuál es cuál.
 .
 ├── README.md                       ← estás aquí
 ├── LICENSE                         ← AGPL-3.0
-├── desplegar.sh                    ← reconstruye y verifica
 ├── .env.example                    ← plantilla: UID y GID
 ├── docker-compose.yml              ← define los cuatro contenedores
 │
@@ -237,23 +236,25 @@ dónde se obtiene y por qué importa.
 ### Desplegar un cambio
 
 ```bash
-./desplegar.sh              # reconstruye los contenedores y verifica que responden
+docker compose up -d --build --wait
 ```
 
 **Aquí no hay que copiar nada.** El repositorio vive en este mismo servidor y este
 directorio *es* producción: el código que git tiene aquí es exactamente el que se
 ejecuta. La versión que corre es, literalmente, `git rev-parse HEAD`.
 
-El guion reconstruye los contenedores, espera a que arranquen y comprueba que el
-servicio responde. Si no responde, te dice cómo mirar qué pasó.
+**`--wait` no es decorativo.** Los cuatro servicios declaran una comprobación de
+salud en `docker-compose.yml`, así que ese comando **se bloquea hasta que el
+sistema está de verdad funcionando**, y falla si alguno no llega. Sin él, `docker
+compose up -d` responde «hecho» en cuanto los contenedores arrancan, que no es lo
+mismo que «el servicio responde» — y ese hueco es justo por donde se cuelan los
+despliegues que parecen correctos y no lo están.
 
-Otros modos:
+Si algo no levanta, `--wait` sale con error y ahí lo ves. Después:
 
 ```bash
-./desplegar.sh --estado     # ¿qué commit corre? ¿hay cambios sin guardar?
-./desplegar.sh --seco       # muestra qué haría, sin tocar nada
-./desplegar.sh --reiniciar  # solo reinicia, sin reconstruir (rápido)
-./desplegar.sh --registros  # últimas líneas de registro de cada contenedor
+docker compose ps                                    # ¿los cuatro en «healthy»?
+curl -s https://webhooks.opensupport.com.bo/health   # ¿responde el servicio?
 ```
 
 > **Cuidado con esto:** como este directorio es producción, **cada cambio que hagas
@@ -273,8 +274,8 @@ git diff
 # 3. Guardar
 git add -A && git commit -m "lo que sea"
 
-# 4. Ponerlo en marcha
-./desplegar.sh
+# 4. Ponerlo en marcha (se verifica solo)
+docker compose up -d --build --wait
 
 # 5. Subir a GitHub (respaldo y para que otros lo vean)
 git push
