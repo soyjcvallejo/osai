@@ -112,6 +112,5 @@
 #    data/skills/             Las habilidades del agente
 #    data/.bash_history       El historial de comandos del servidor
 #    redis-data/              Volcado de la cola de trabajo
-#    .desplegado              Estado de la máquina, no código
 #
 # ============================================================================
