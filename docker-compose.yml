@@ -225,10 +225,23 @@ services:
       - no-new-privileges:true
     cap_drop:
       - ALL
-    cap_add:
-      - CHOWN
-      - SETGID
-      - SETUID
+    # ── Sin root y sin capacidades ───────────────────────────────────────────
+    # La imagen de Redis arranca como root solo para poder `chown` su directorio
+    # y bajar privilegios con `setpriv`. Eso obligaba a concederle CHOWN, SETGID
+    # y SETUID — las únicas capacidades de todo el despliegue.
+    #
+    # Dándole el usuario explícitamente, esa rama del entrypoint ya no se cumple
+    # (`id -u` no es 0), así que no hay chown, ni setpriv, ni capacidades. Redis
+    # arranca directamente como este usuario y punto.
+    #
+    # Ventaja de regalo: `redis-data/` pasa a ser tuyo y se puede gestionar sin
+    # `sudo` ni contenedores de por medio.
+    #
+    # REQUISITO: `redis-data/` tiene que existir con este dueño ANTES de arrancar.
+    # Docker crea los directorios que faltan como root, y entonces Redis no podría
+    # escribir. Ver docs/DESPLIEGUE.md. Si se borra, el fallo es ruidoso: `--wait`
+    # corta el despliegue en el acto.
+    user: "${HERMES_UID:-1000}:${HERMES_GID:-1000}"
     # Comprobación de salud: `redis-cli ping` responde `PONG` si está bien.
     # Sirve para dos cosas: que `--wait` no dé el despliegue por bueno antes de
     # que la cola esté lista, y que Docker reinicie Redis solo si se cuelga.

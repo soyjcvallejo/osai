@@ -104,6 +104,27 @@ En `docker-compose.yml`, ajusta el dominio en las etiquetas de Traefik:
 
 ---
 
+## Paso 4b — Crear el directorio de Redis con el dueño correcto
+
+**Esto hay que hacerlo antes del primer arranque.** El contenedor de Redis corre
+deliberadamente **sin privilegios y sin capacidades** (a diferencia del `redis` oficial, que
+arranca como root para poder `chown` su propio directorio). A cambio, `redis-data/` tiene que
+existir ya con el dueño correcto:
+
+```bash
+mkdir -p redis-data
+sudo chown -R "$(id -u):$(id -g)" redis-data
+```
+
+Si te lo saltas, Docker creará el directorio como `root` y Redis **no podrá escribir en él**.
+No pasa nada raro ni silencioso: con `--wait`, el despliegue se corta en el acto y `docker
+compose ps` muestra el contenedor sin llegar a `healthy`.
+
+La ventaja de tenerlo así es que `redis-data/` te pertenece y se puede gestionar sin `sudo`
+ni contenedores de por medio.
+
+---
+
 ## Paso 5 — Arrancar
 
 ```bash
