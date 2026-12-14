@@ -365,9 +365,24 @@ async def bucle() -> None:
 
         # 3) Esperar a que llegue uno nuevo. Pedimos de uno en uno para no acaparar.
         #    `">"` significa "los que no me hayan entregado nunca todavía".
-        respuesta = await asyncio.to_thread(
-            r.xreadgroup, GRUPO, CONSUMIDOR, {COLA: ">"}, 1, BLOQUEO_MS
-        )
+        #
+        #    El `try` cubre un caso que ya nos tumbó el worker una vez: si el flujo o
+        #    el grupo desaparecen por debajo (un `FLUSHALL`, un `DEL` a mano, alguien
+        #    limpiando), Redis responde NOGROUP y la excepción mataba el proceso. Un
+        #    fallo recuperable no debe tumbar al único consumidor de la cola: se
+        #    vuelve a crear el grupo y se sigue.
+        try:
+            respuesta = await asyncio.to_thread(
+                r.xreadgroup, GRUPO, CONSUMIDOR, {COLA: ">"}, 1, BLOQUEO_MS
+            )
+        except redis_lib.ResponseError as exc:
+            if "NOGROUP" not in str(exc):
+                raise   # cualquier otro error de Redis sí es un problema de verdad
+            log.warning("el grupo %s desapareció (¿se borró el flujo?): se vuelve a crear", GRUPO)
+            asegurar_grupo(r)
+            await asyncio.sleep(1)
+            continue
+
         for _stream, mensajes in respuesta or []:
             for msg_id, campos in mensajes:
                 await atender(r, msg_id, campos)
