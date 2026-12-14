@@ -1,5 +1,7 @@
 # OSai — Agente de IA para WhatsApp
 
+[![Pruebas](https://github.com/soyjcvallejo/osai/actions/workflows/pruebas.yml/badge.svg)](https://github.com/soyjcvallejo/osai/actions/workflows/pruebas.yml)
+
 Un agente de inteligencia artificial que atiende a los clientes de **Open Support**
 (Bolivia) por WhatsApp: responde consultas comerciales, consulta stock y precios, y
 pasa la conversación a una persona cuando hace falta.

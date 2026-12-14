@@ -1,0 +1,65 @@
+# ============================================================================
+#  Pruebas automáticas
+# ============================================================================
+#
+#  GitHub ejecuta las pruebas de `tests/` en cada push y en cada propuesta de
+#  cambio, en una máquina virtual suya (Ubuntu limpio). El resultado aparece
+#  como un ✓ o un ✗ junto al commit.
+#
+#  POR QUÉ ESTO Y NO OTRA COSA
+#    Las pruebas ya existían, pero había que acordarse de ejecutarlas y saberse
+#    el comando. Unas pruebas que dependen de la memoria no protegen de nada.
+#    Aquí se ejecutan solas, sin que nadie tenga que hacer nada.
+#
+#  QUÉ **NO** HACE
+#    No despliega. Solo comprueba el código. El despliegue sigue siendo
+#    deliberadamente manual: que un push llegue solo hasta producción significa
+#    que un error se sirve a los clientes sin que nadie lo mire.
+#
+#  COSTE
+#    Cero. En repositorios públicos GitHub regala los minutos de ejecución.
+#
+# ============================================================================
+
+name: Pruebas
+
+on:
+  push:
+  pull_request:
+
+# El robot que ejecuta esto no necesita escribir nada: solo leer el código.
+# Se lo dejamos explícito, que es la misma regla que aplicamos en el servidor.
+permissions:
+  contents: read
+
+jobs:
+  pruebas:
+    name: Las 16 pruebas
+    runs-on: ubuntu-latest
+
+    steps:
+      # ── 1. Traer el código ──────────────────────────────────────────────
+      - name: Traer el código
+        uses: actions/checkout@v4
+
+      # ── 2. Preparar Python ──────────────────────────────────────────────
+      # La misma versión que usa el contenedor de producción, para que lo que
+      # se prueba aquí sea lo que corre allí.
+      - name: Preparar Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: ingress/requirements.txt
+
+      # ── 3. Instalar lo que necesitan las pruebas ────────────────────────
+      # Las pruebas NO necesitan claves ni configuración: se definen sus
+      # propios valores de mentira y no llaman a ningún servicio real.
+      - name: Instalar dependencias
+        run: pip install -r ingress/requirements.txt
+
+      # ── 4. Ejecutar ─────────────────────────────────────────────────────
+      # `-v` lista cada prueba por su nombre, para que si falla una se vea
+      # cuál y no solo «algo falló».
+      - name: Ejecutar las pruebas
+        run: python -m unittest discover -s tests -p 'test_*.py' -v

@@ -68,6 +68,12 @@
 !tests/
 !tests/**
 
+# --- La integración continua ---
+#  El flujo que ejecuta las pruebas en cada push. Sin estas dos líneas no se
+#  publica, porque la lista blanca prohíbe todo por defecto.
+!/.github/
+!/.github/**
+
 # --- Las plantillas de configuración ---
 #
 #  `data/` NO se publica —ahí viven las conversaciones de los clientes, las
