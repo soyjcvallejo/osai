@@ -105,6 +105,7 @@ import logging      # para escribir el registro de lo que va pasando
 import os           # para leer la configuración de las variables de entorno
 import re           # para pequeñas manipulaciones de texto
 import time         # para saber la hora actual
+import unicodedata  # para normalizar órdenes sin importar tildes o mayúsculas
 import uuid         # para generar identificadores únicos cuando haga falta
 from dataclasses import asdict, dataclass   # para definir "moldes" de datos
 from typing import Any, Mapping             # solo para anotaciones de tipos
@@ -112,6 +113,7 @@ from typing import Any, Mapping             # solo para anotaciones de tipos
 import httpx                                    # cliente HTTP: para llamar a otros servicios
 from fastapi import BackgroundTasks, FastAPI, Request, Response   # el servidor web
 from logutil import configurar, turno           # nuestro registro con seguimiento por turno
+from config import cargar_handoff_ttl          # ajustes operativos propios de OSai
 
 
 # Prepara el registro de actividad (los "logs"). A partir de aquí, cada línea que se
@@ -123,9 +125,8 @@ log = logging.getLogger("osai.ingress")
 
 # ═══════════════════════════════════════════════════════════════════════════════
 #  SECCIÓN 1 — CONFIGURACIÓN
-#  Todo lo que se puede ajustar sin tocar el código se lee aquí, de las llamadas
-#  "variables de entorno". Son valores que se definen fuera del programa (en un
-#  archivo `.env`), para no tener que reescribir el código ni publicar secretos.
+#  Todo lo ajustable se lee de variables de entorno (infraestructura) o de
+#  `data/osai-config.yaml` (comportamiento propio del agente).
 # ═══════════════════════════════════════════════════════════════════════════════
 
 
@@ -216,9 +217,32 @@ COLA = os.getenv("COLA_STREAM", "osai:trabajos")
 # 10.000 es holgadísimo para el volumen de una empresa como Open Support.
 COLA_MAXLEN = int(os.getenv("COLA_MAXLEN", "10000"))
 
+# ── Handoff: cuánto tiempo la conversación pertenece a una persona ─────────────
+# Cuando una persona responde al cliente (desde el panel, la app o WhatsApp Web),
+# el agente se aparta durante este tiempo para no pisarse con ella. Cada respuesta
+# humana reinicia el contador; pasado el plazo sin más respuestas humanas, la
+# conversación vuelve sola al agente (red de seguridad). La plantilla usa 120 min.
+HANDOFF_TTL = cargar_handoff_ttl()
+if "HANDOFF_TTL_SECONDS" in os.environ:
+    log.warning(
+        "HANDOFF_TTL_SECONDS ya no se usa; configura handoff.minutos_sin_respuesta_humana "
+        "en data/osai-config.yaml"
+    )
+# Dónde guardamos quién es dueño de la conversación (presencia de la clave = humano).
+CLAVE_DUENO = os.getenv("HANDOFF_KEY_PREFIX", "osai:dueno:")
+# Contexto temporal del contacto: nombre y conversación para que la lista de handoffs
+# en Telegram sea legible. Caduca junto con el handoff y se borra al devolver a OSai.
+CLAVE_HANDOFF_META = os.getenv("HANDOFF_METADATA_KEY_PREFIX", "osai:handoff:meta:")
+# Valores de `sentVia` que NO significan que una persona respondió: nuestro agente
+# por la API y las automatizaciones de Zernio. Cualquier otro valor (`null`,
+# `human`) significa que una persona escribió. Verificado en producción: la app y
+# WhatsApp Web envían `null`, el panel envía `human`, la API envía `api`.
+SENT_VIA_NO_HUMANO = {"api", "broadcast", "sequence", "workflow",
+                      "comment_automation", "bulk-api"}
+
 
 # Crea la aplicación web. Es el objeto que atiende las llamadas que llegan de Zernio.
-app = FastAPI(title="OSai ingress", version="0.3.0")
+app = FastAPI(title="OSai ingress", version="0.4.0")
 
 
 # Traduce el nombre interno de cada red social a como lo escribimos los humanos.
@@ -257,7 +281,11 @@ try:
 except Exception as exc:  # noqa: BLE001
     # No es un error fatal: el programa puede seguir en modo limitado. Pero hay que
     # dejarlo bien claro en el registro, porque en este modo se pueden perder mensajes.
+    # IMPORTANTE: `_redis` tiene que quedar a None de verdad; si el objeto muerto se
+    # quedara aquí, cada `_marca` reventaría en el primer uso (defecto que quedó
+    # escondido hasta que las pruebas del handoff lo destaparon).
     log.warning("Redis no disponible (%s) → dedupe en memoria (sólo para pruebas)", exc)
+    _redis = None
 
 
 def _marca(clave: str, ttl: int | None) -> bool:
@@ -283,6 +311,191 @@ def _marca(clave: str, ttl: int | None) -> bool:
         return False
     _memory.add(clave)
     return True
+
+
+# ── Handoff: de quién es cada conversación en cada momento ────────────────────
+# Regla (la misma del sector entero): una conversación tiene UN dueño — el agente
+# o una persona — y el agente solo responde mientras es suya. Una persona se hace
+# dueña al responder al cliente; la conversación vuelve sola al agente pasados
+# HANDOFF_TTL segundos sin más respuestas humanas.
+# Respaldo para las pruebas sin Redis: sesión → instante (epoch) en que vence.
+_dueno_memoria: dict[str, float] = {}
+_handoff_meta_memoria: dict[str, dict[str, str]] = {}
+
+
+def _normalizar_orden(texto: str) -> str:
+    """Quita tildes, puntuación y diferencias de mayúsculas para comparar órdenes."""
+    descompuesto = unicodedata.normalize("NFKD", texto.casefold())
+    sin_tildes = "".join(c for c in descompuesto if not unicodedata.combining(c))
+    return re.sub(r"[^a-z0-9]+", " ", sin_tildes).strip()
+
+
+def _clasificar_comando_handoff(texto: str | None) -> str | None:
+    """Reconoce solo peticiones breves y explícitas, no menciones dentro de una frase."""
+    if not texto:
+        return None
+    frase = _normalizar_orden(texto)
+    humano = (r"(?:(?:por favor|quiero|quisiera) )?"
+              r"(?:chatear|hablar) con (?:(?:un|una|el|la) )?"
+              r"(?:humano|persona|asesor|agente(?: humano)?)(?: por favor)?")
+    osai = (r"(?:(?:por favor|quiero|quisiera) )?"
+            r"(?:chatear|hablar) con (?:(?:la|el) )?(?:osai|ia|inteligencia artificial)(?: por favor)?")
+    volver = (r"(?:(?:por favor|quiero|quisiera) )?volver (?:a )?"
+             r"(?:chatear|hablar) con (?:(?:la|el) )?(?:osai|ia|inteligencia artificial)(?: por favor)?")
+    if re.fullmatch(humano, frase):
+        return "humano"
+    if re.fullmatch(osai, frase) or re.fullmatch(volver, frase):
+        return "osai"
+    return None
+
+
+def _parsear_comando_telegram(texto: str | None) -> tuple[str, str | None] | None:
+    """Interpreta /osai lista o /osai <teléfono>; la selección es por número exacto."""
+    if not texto:
+        return None
+    coincidencia = re.fullmatch(r"/osai(?:@[A-Za-z0-9_]+)?(?:\s+(.*))?", texto.strip(), re.I)
+    if not coincidencia:
+        return None
+    argumento = (coincidencia.group(1) or "").strip()
+    if argumento.casefold() in ("lista", "list"):
+        return ("lista", None)
+    numero = re.match(r"^([+0-9][0-9\s().-]*[0-9])(?:\s+.*)?$", argumento)
+    if numero:
+        digitos = re.sub(r"\D", "", numero.group(1))
+        if 8 <= len(digitos) <= 15:
+            return ("retomar", digitos)
+    return ("ayuda", None)
+
+
+def _leer_handoff_meta(session_key: str) -> dict[str, str]:
+    clave = CLAVE_HANDOFF_META + session_key
+    if _redis is not None:
+        try:
+            contenido = _redis.get(clave)
+            if contenido:
+                datos = json.loads(contenido)
+                if isinstance(datos, dict):
+                    return {str(k): str(v) for k, v in datos.items() if v is not None}
+        except Exception:  # noqa: BLE001 — los metadatos no deben tumbar el ingress
+            pass
+    return dict(_handoff_meta_memoria.get(session_key, {}))
+
+
+def _guardar_handoff_metadata(session_key: str, *, nombre: str | None = None,
+                               telefono: str | None = None,
+                               conversation_id: str | None = None) -> None:
+    """Guarda temporalmente el nombre/teléfono del contacto para la lista de handoffs."""
+    datos = _leer_handoff_meta(session_key)
+    for campo, valor in (("nombre", nombre), ("telefono", telefono),
+                         ("conversation_id", conversation_id)):
+        if valor and str(valor).strip():
+            datos[campo] = str(valor).strip()
+    if not datos:
+        return
+    _handoff_meta_memoria[session_key] = datos
+    if _redis is not None:
+        try:
+            _redis.set(CLAVE_HANDOFF_META + session_key,
+                       json.dumps(datos, ensure_ascii=False), ex=HANDOFF_TTL)
+        except Exception:  # noqa: BLE001 — seguimos con el respaldo en memoria
+            log.warning("no se pudo guardar contexto temporal del handoff")
+
+
+def _marcar_dueno_humano(session_key: str, ahora: float | None = None,
+                         metadata: Mapping[str, str | None] | None = None) -> None:
+    """Apunta que una persona se hizo cargo. Cada respuesta humana reinicia el plazo."""
+    ahora = time.time() if ahora is None else ahora
+    vence = ahora + HANDOFF_TTL
+    if metadata:
+        _guardar_handoff_metadata(
+            session_key, nombre=metadata.get("nombre"), telefono=metadata.get("telefono"),
+            conversation_id=metadata.get("conversation_id"),
+        )
+    if _redis is not None:
+        try:
+            _redis.set(CLAVE_DUENO + session_key, str(vence), ex=HANDOFF_TTL)
+            meta = _leer_handoff_meta(session_key)
+            if meta:
+                _redis.set(CLAVE_HANDOFF_META + session_key,
+                           json.dumps(meta, ensure_ascii=False), ex=HANDOFF_TTL)
+            _dueno_memoria.pop(session_key, None)
+            return
+        except Exception:  # noqa: BLE001 — seguimos con el respaldo en memoria
+            log.warning("Redis no disponible para el handoff; se usa el respaldo en memoria")
+    _dueno_memoria[session_key] = vence
+
+
+def _liberar_dueno_humano(session_key: str) -> bool:
+    """Devuelve a OSai una sola conversación y elimina su contexto temporal."""
+    existia = _dueno_humano(session_key)
+    _dueno_memoria.pop(session_key, None)
+    _handoff_meta_memoria.pop(session_key, None)
+    if _redis is not None:
+        try:
+            _redis.delete(CLAVE_DUENO + session_key,
+                          CLAVE_HANDOFF_META + session_key)
+        except Exception:  # noqa: BLE001 — el respaldo local sigue siendo útil
+            log.warning("no se pudo borrar el handoff de Redis")
+    return existia
+
+
+def _listar_handoffs(ahora: float | None = None) -> list[dict[str, Any]]:
+    """Devuelve los handoffs activos con identidad inequívoca y segundos restantes."""
+    ahora = time.time() if ahora is None else ahora
+    filas: list[dict[str, Any]] = []
+    if _redis is not None:
+        try:
+            for clave in _redis.scan_iter(match=CLAVE_DUENO + "*", count=200):
+                clave = clave.decode() if isinstance(clave, bytes) else str(clave)
+                session_key = clave[len(CLAVE_DUENO):]
+                valor = _redis.get(clave)
+                if valor is None:
+                    continue
+                ttl = _redis.ttl(clave)
+                vence = float(valor)
+                restante = min(ttl, max(0, int(vence - ahora))) if ttl > 0 else max(0, int(vence - ahora))
+                if restante <= 0:
+                    continue
+                meta = _leer_handoff_meta(session_key)
+                filas.append({
+                    "session_key": session_key,
+                    "telefono": meta.get("telefono") or session_key.removeprefix("wa:"),
+                    "nombre": meta.get("nombre") or "Sin nombre registrado",
+                    "segundos_restantes": restante,
+                })
+            return sorted(filas, key=lambda fila: (fila["nombre"].casefold(), fila["telefono"]))
+        except Exception:  # noqa: BLE001 — si Redis falla, mostramos solo respaldo local
+            log.warning("no se pudo listar handoffs desde Redis; se usa respaldo local")
+    for session_key, vence in _dueno_memoria.items():
+        restante = max(0, int(vence - ahora))
+        if restante:
+            meta = _handoff_meta_memoria.get(session_key, {})
+            filas.append({
+                "session_key": session_key,
+                "telefono": meta.get("telefono") or session_key.removeprefix("wa:"),
+                "nombre": meta.get("nombre") or "Sin nombre registrado",
+                "segundos_restantes": restante,
+            })
+    return sorted(filas, key=lambda fila: (fila["nombre"].casefold(), fila["telefono"]))
+
+
+def _dueno_humano(session_key: str, ahora: float | None = None) -> bool:
+    """¿La conversación la lleva una persona en este momento?
+
+    Devuelve True solo mientras quede plazo; en cuanto vence, la conversación
+    vuelve sola al agente (la red de seguridad de HANDOFF_TTL).
+    """
+    ahora = time.time() if ahora is None else ahora
+    if _redis is not None:
+        try:
+            valor = _redis.get(CLAVE_DUENO + session_key)
+            if valor is None:
+                return False
+            return float(valor) > ahora
+        except Exception:  # noqa: BLE001 — caemos al respaldo en memoria
+            pass
+    vence = _dueno_memoria.get(session_key)
+    return vence is not None and vence > ahora
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -627,12 +840,32 @@ async def _send_to_zernio(client: httpx.AsyncClient, conversation_id: str, text:
     Aquí SÍ propagamos los errores (no hay try/except): si no se pudo enviar, el
     worker tiene que enterarse para reintentar.
     """
+    # El worker procesa un envío a la vez. Guardamos el evento tras el 2xx:
+    # un envío fallido no consume el saludo y su reintento conserva el formato.
+    clave = f"osai:presentacion:{conversation_id}"
+    if _redis is None:
+        raise RuntimeError("No se puede comprobar la presentación sin Redis; reintentar el envío")
+    primero = _redis.get(clave)
+    cuerpo = re.sub(r"(?:\s*\n\s*[*_]*[-–—]?\s*OSai[*_]*\s*)+$", "", text.strip(), flags=re.I)
+    if primero is None or primero == idem_key:
+        enlace = "https://www.opensupport.com.bo/r/OSai"
+        presentacion = "Hola, soy OSai, el agente autónomo de Open Support."
+        patron_presentacion = re.compile(
+            r"^(?:hola[!¡,.\s]*)?soy\s+\**OSai\**[,]?\s+el agente autónomo de Open Support\.?\s*",
+            re.IGNORECASE,
+        )
+        cuerpo = cuerpo.removeprefix(enlace).lstrip()
+        cuerpo = patron_presentacion.sub("", cuerpo, count=1).lstrip()
+        cuerpo = enlace + "\n" + presentacion + ("\n\n" + cuerpo if cuerpo else "")
+    text = cuerpo.rstrip() + "\n\n-OSai"
     sent = await client.post(
         ZERNIO_API_BASE + ZERNIO_SEND_PATH,
         headers={"Authorization": f"Bearer {ZERNIO_KEY}", "Idempotency-Key": idem_key},
         json={"conversationId": conversation_id, "message": text},
     )
     sent.raise_for_status()
+    if primero is None:
+        _redis.set(clave, idem_key, ex=86400, nx=True)
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -684,7 +917,8 @@ async def enviar_telegram(texto: str, *, marca: str | None = None,
             return False
         return True
     except httpx.HTTPError as exc:
-        log.warning("no se pudo avisar por Telegram: %s", exc)
+        # La excepción HTTP puede incluir la URL completa del bot, que lleva el token.
+        log.warning("no se pudo avisar por Telegram (%s)", type(exc).__name__)
         return False
 
 
@@ -704,6 +938,38 @@ async def _avisar_operador(evt: Evento, respuesta: str, session_id: str | None) 
     )
     if await enviar_telegram(texto, marca=f"zernio:derivar:{evt.session_key}", ttl=AVISO_TTL):
         log.info("aviso de derivación enviado a Telegram (%s)", evt.session_key)
+
+
+async def _procesar_orden_del_contacto(evt: Evento, orden: str) -> None:
+    """Aplica la elección explícita del contacto sin pasarla por el modelo."""
+    metadata = {
+        "nombre": evt.nombre,
+        "telefono": evt.telefono,
+        "conversation_id": evt.conversation_id,
+    }
+    if orden == "humano":
+        _marcar_dueno_humano(evt.session_key, metadata=metadata)
+        respuesta = "Gracias. Avisaremos a una persona del equipo para que continúe tu atención."
+        aviso = (
+            "🙋 El contacto solicitó atención humana\n\n"
+            f"Cliente: {evt.titulo}\n"
+            f"Canal: {evt.plataforma or 'desconocido'}\n"
+            f"Teléfono: {evt.telefono or evt.identidad}\n\n"
+            "Para ver los handoffs y devolver uno a OSai: /osai lista"
+        )
+    else:
+        _liberar_dueno_humano(evt.session_key)
+        respuesta = "Listo, OSai retoma la conversación. ¿En qué puedo ayudarte?"
+        aviso = ""
+
+    if evt.conversation_id:
+        async with httpx.AsyncClient(timeout=15.0) as cliente:
+            await _send_to_zernio(cliente, evt.conversation_id, respuesta,
+                                  f"reply:{evt.event_id}")
+    if aviso:
+        await enviar_telegram(aviso, marca=f"osai:pedido-humano:{evt.session_key}",
+                              ttl=AVISO_TTL)
+    log.info("orden explícita del contacto aplicada (%s) | %s", orden, evt.session_key)
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -745,6 +1011,13 @@ async def procesar_evento(evt: Evento) -> None:
     si reintentar y cuándo rendirse. Si aquí los tragáramos, el mensaje del cliente se
     perdería sin que nadie se enterara.
     """
+    # En una frase de control no llamamos al modelo. La intención debe ser explícita
+    # (el clasificador está anclado a la frase completa para evitar falsos positivos).
+    orden = _clasificar_comando_handoff(evt.text)
+    if orden:
+        await _procesar_orden_del_contacto(evt, orden)
+        return
+
     # Sin conversación o sin texto no hay nada que hacer. (Por ejemplo, un aviso de
     # "el cliente envió una foto": todavía no procesamos adjuntos.)
     if not evt.conversation_id or not (evt.text or "").strip():
@@ -772,6 +1045,13 @@ async def procesar_evento(evt: Evento) -> None:
             cuerpo, deriva = _separar_derivacion(reply)
             if deriva:
                 await _avisar_operador(evt, cuerpo, session_id)
+                # A partir de aquí la conversación es de una persona: el agente se
+                # aparta YA, sin esperar a que la persona escriba. El contador se
+                # reinicia con cada respuesta humana y vence a las HANDOFF_TTL.
+                _marcar_dueno_humano(evt.session_key, metadata={
+                    "nombre": evt.nombre, "telefono": evt.telefono,
+                    "conversation_id": evt.conversation_id,
+                })
 
             if cuerpo:
                 await _send_to_zernio(client, evt.conversation_id, cuerpo,
@@ -794,6 +1074,58 @@ async def health() -> dict:
             "api": "zernio-v2",
             "redis": _redis is not None,            # ¿tenemos cola de verdad?
             "secreto_configurado": ZERNIO_V2_KEY is not None}   # ¿podemos validar firmas?
+
+
+def _procesar_envio(payload: dict[str, Any], headers: Mapping[str, str]) -> Response:
+    """Atiende un `message.sent`: si lo mandó una persona, el agente se aparta.
+
+    Zernio reenvía TODOS los mensajes salientes de la conversación, incluidos los
+    que manda el propio agente por la API. `sentVia` los distingue: `api` y las
+    automatizaciones son nuestros; `null` o `human` los mandó una persona desde el
+    panel, la app o WhatsApp Web. En ese caso apartamos al agente durante
+    HANDOFF_TTL segundos para que no se pise con el humano.
+    """
+    data = payload.get("data") or {}
+    obj = data.get("object") or {}
+    conv = data.get("conversation") or {}
+
+    event_id = headers.get("webhook-id") or payload.get("id") or str(uuid.uuid4())
+    # Mismo dedupe que los entrantes: Zernio reintenta con el mismo `webhook-id`.
+    if not _marca(f"zernio:evt:{event_id}", DEDUPE_TTL):
+        return Response(status_code=200)   # repetido: ya lo vimos
+
+    participante = (conv.get("participantId")
+                    or conv.get("platformConversationId") or "").strip()
+    # `wa:` es el prefijo fijo de las claves de sesión (ver `Evento.session_key`):
+    # identifica la conversación, no el canal. Así la clave coincide con la que
+    # usan los entrantes, aunque el canal no sea WhatsApp.
+    session_key = f"wa:{participante}" if participante else ""
+
+    sent_via = obj.get("sentVia")
+    if not session_key or sent_via in SENT_VIA_NO_HUMANO:
+        log.info("envío propio o automático ignorado (sentVia=%r) | %s",
+                 sent_via, session_key or "sin conversación")
+        return Response(status_code=200)
+
+    _marcar_dueno_humano(session_key)
+    log.info("una persona respondió (sentVia=%r): el agente se aparta %ds | %s",
+             sent_via, HANDOFF_TTL, session_key)
+    return Response(status_code=200)
+
+
+def _procesar_control(payload: dict[str, Any], headers: Mapping[str, str]) -> Response:
+    """Atiende `conversation.control_changed` (el handover de Meta entre apps).
+
+    Sin Meta Business Agent activo, este evento no dispara nunca; lo registramos
+    igualmente: si algún día se monta otro sistema que pase hilos, aquí queda la
+    trazabilidad de quién es dueño.
+    """
+    event_id = headers.get("webhook-id") or payload.get("id") or str(uuid.uuid4())
+    if not _marca(f"zernio:evt:{event_id}", DEDUPE_TTL):
+        return Response(status_code=200)
+    data = payload.get("data") or {}
+    log.info("cambio de control: %s", json.dumps(data, ensure_ascii=False)[:300])
+    return Response(status_code=200)
 
 
 @app.post("/webhooks/zernio")
@@ -824,10 +1156,16 @@ async def zernio_webhook(request: Request, background: BackgroundTasks) -> Respo
 
     evt = _normalize(payload, request.headers)
 
-    # ── 2) ¿Es un mensaje recibido? ──────────────────────────────────────────
-    # Zernio también avisa de otras cosas (comentarios, reseñas, inicio de
-    # conversación). De momento solo atendemos mensajes entrantes. Se responde "200"
-    # para que Zernio sepa que lo recibimos y no lo reintente.
+    # ── 2) ¿Qué ha pasado? ───────────────────────────────────────────────────
+    # Zernio avisa de muchas cosas (comentarios, reseñas, inicio de conversación,
+    # mensajes salientes…). Dos de ellas tienen trabajo aquí:
+    #   · message.sent               → ¿respondió una persona? (cambia el dueño)
+    #   · conversation.control_changed → solo registro (handover de Meta)
+    # Todo lo demás se responde "200" para que Zernio sepa que lo recibimos.
+    if evt.tipo == "message.sent":
+        return _procesar_envio(payload, request.headers)
+    if evt.tipo == "conversation.control_changed":
+        return _procesar_control(payload, request.headers)
     if evt.tipo != "message.received":
         return Response(status_code=200)
 
@@ -839,18 +1177,32 @@ async def zernio_webhook(request: Request, background: BackgroundTasks) -> Respo
         log.info("duplicado ignorado: %s", evt.event_id)
         return Response(status_code=200)
 
-    # ── 4) ¿Lo está atendiendo una persona? ─────────────────────────────────
-    # Si alguien del equipo ya tomó la conversación (lo que Zernio llama "standby"),
-    # no nos metemos: no queremos que el agente y una persona se pisen.
-    if evt.standby:
-        log.info("standby, se omite: %s", evt.event_id)
-        return Response(status_code=200)
-
-    # ── 5) ¿Trae texto y va en la dirección buena? ──────────────────────────
-    # Por ahora solo los mensajes que ESCRIBE el cliente, y solo si traen texto.
-    # Los adjuntos (fotos, documentos) quedan para más adelante.
+    # Solo procesamos mensajes entrantes con texto. Primero guardamos los datos
+    # temporales del contacto, porque un mensaje humano saliente puede no incluir el nombre.
     if evt.direccion != "incoming" or not (evt.text or "").strip():
         return Response(status_code=200)
+    _guardar_handoff_metadata(
+        evt.session_key, nombre=evt.nombre, telefono=evt.telefono,
+        conversation_id=evt.conversation_id,
+    )
+
+    # Las órdenes explícitas del contacto prevalecen sobre standby/handoff: si pide
+    # volver a OSai, debe poder hacerlo aunque una persona hubiera tomado la conversación.
+    orden = _clasificar_comando_handoff(evt.text)
+    if orden == "humano":
+        _marcar_dueno_humano(evt.session_key, metadata={
+            "nombre": evt.nombre, "telefono": evt.telefono,
+            "conversation_id": evt.conversation_id,
+        })
+    elif orden == "osai":
+        _liberar_dueno_humano(evt.session_key)
+    else:
+        if evt.standby:
+            log.info("standby, se omite: %s", evt.event_id)
+            return Response(status_code=200)
+        if _dueno_humano(evt.session_key):
+            log.info("la lleva una persona, se omite: %s", evt.event_id)
+            return Response(status_code=200)
 
     # ── 6) Responder ya y encolar ───────────────────────────────────────────
     # Zernio exige respuesta en menos de 5 segundos, así que no esperamos a que el

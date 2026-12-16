@@ -121,6 +121,9 @@ services:
       REDIS_URL: "redis://redis:6379/0"
       ZERNIO_API_URL: "https://api.zernio.com"    # API v2
       ZERNIO_SEND_PATH: "/messages"               # POST /v2/messages
+      OSAI_CONFIG_PATH: "/run/osai-config.yaml"
+    volumes:
+      - ./data/osai-config.yaml:/run/osai-config.yaml:ro
     networks:
       - default
       - inverseproxy_shared
@@ -183,6 +186,9 @@ services:
       REDIS_URL: "redis://redis:6379/0"
       ZERNIO_API_URL: "https://api.zernio.com"
       ZERNIO_SEND_PATH: "/messages"
+      OSAI_CONFIG_PATH: "/run/osai-config.yaml"
+    volumes:
+      - ./data/osai-config.yaml:/run/osai-config.yaml:ro
     networks:
       - default
     depends_on:

@@ -59,6 +59,10 @@ Rellena estos valores:
 | `TELEGRAM_HOME_CHANNEL` | El chat donde quieres los avisos |
 | `HERMES_UID` / `HERMES_GID` | Los sacas con `id -u` y `id -g` (van en `.env`, no en `data/.env`) |
 
+El plazo del handoff ya no se configura en `data/.env`: va en `data/osai-config.yaml`,
+que se prepara en el paso siguiente. Si tu instalación conserva `HANDOFF_TTL_SECONDS`
+en `data/.env`, elimínalo; el programa lo ignora y avisa al iniciar.
+
 > **El error que ya cometimos una vez:** escribir `whse_` en vez de `whsec_` (sin la
 > `c`). El sistema arranca sin quejarse, pero **todas** las entregas fallan con
 > error 401 y el registro no da ninguna pista. Si algo no entra, mira esto primero.
@@ -69,12 +73,16 @@ Rellena estos valores:
 
 ```bash
 cp data/config.yaml.example data/config.yaml
+cp data/osai-config.yaml.example data/osai-config.yaml
 cp data/SOUL.md.example     data/SOUL.md
 ```
 
 - **`config.yaml`** decide qué herramientas tiene el agente en cada canal. Viene ya
   configurado de forma segura: el agente de WhatsApp no tiene terminal, ni navegador,
   ni acceso a archivos. **Léelo**: es la defensa principal del sistema.
+- **`osai-config.yaml`** reúne ajustes operativos propios de OSai, separados de Hermes.
+  Por ahora contiene el plazo del handoff: `handoff.minutos_sin_respuesta_humana`,
+  expresado en minutos. El ejemplo usa 120. No pongas secretos aquí.
 - **`SOUL.md`** es la personalidad del agente. Ajústalo a tu negocio: cómo se llama,
   cómo habla, qué sabe hacer y qué no. La plantilla trae los huecos marcados con
   «comillas angulares».

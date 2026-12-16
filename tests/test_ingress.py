@@ -31,10 +31,12 @@ import asyncio
 import base64
 import hashlib
 import hmac
+import json
 import logging
 import os
 import sys
 import unittest
+from unittest.mock import AsyncMock, patch
 
 # ── Preparación del entorno ──────────────────────────────────────────────────
 # El código lee la configuración de variables de entorno, así que hay que definirlas
@@ -46,13 +48,50 @@ os.environ.update({
     "ZERNIO_V2_SECRET": "whsec_" + base64.b64encode(b"x" * 32).decode(),
     "RUN_POLL_TIMEOUT_SECONDS": "2",     # plazos cortos: las pruebas deben ir rápido
     "RUN_POLL_INTERVAL_SECONDS": "0.05",
+    "HANDOFF_TTL_SECONDS": "1800",  # valor legado: el YAML debe tener precedencia
 })
+os.environ["OSAI_CONFIG_PATH"] = os.path.abspath(
+    os.path.join(os.path.dirname(__file__), "..", "data", "osai-config.yaml.example")
+)
 
 # Para poder importar main.py, hay que decirle a Python dónde está.
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "ingress"))
 
 import httpx      # noqa: E402
 import main       # noqa: E402
+import worker     # noqa: E402
+
+
+class PruebaHandoffDesdeYAML(unittest.TestCase):
+    def test_main_usa_el_tiempo_del_archivo_osai(self):
+        self.assertEqual(main.HANDOFF_TTL, 120 * 60)
+
+
+class TestFormatoCliente(unittest.IsolatedAsyncioTestCase):
+    async def test_presentacion_firma_reintento_y_saludo_del_modelo(self):
+        mensajes = []
+        def recibir(req):
+            mensajes.append(json.loads(req.content)["message"])
+            return httpx.Response(200)
+        from unittest.mock import MagicMock
+        almacen = MagicMock()
+        estado = {}
+        almacen.get.side_effect = estado.get
+        almacen.set.side_effect = lambda k, v, **kw: estado.setdefault(k, v)
+        async with httpx.AsyncClient(transport=httpx.MockTransport(recibir)) as cliente:
+            with patch.object(main, "_redis", almacen):
+                for conversacion, evento, texto in [
+                    ("chat-prueba", "uno", "Avisaremos al equipo."),
+                    ("chat-prueba", "uno", "Avisaremos al equipo."),
+                    ("otro-chat", "dos", "Soy OSai, el agente autónomo de Open Support. Puedo ayudarte."),
+                    ("chat-prueba", "tres", "Retomo tu consulta.\n— OSai"),
+                ]:
+                    await main._send_to_zernio(cliente, conversacion, texto, evento)
+        saludo = "https://www.opensupport.com.bo/r/OSai\nHola, soy OSai, el agente autónomo de Open Support."
+        self.assertEqual(mensajes[0], saludo + "\n\nAvisaremos al equipo.\n\n-OSai")
+        self.assertEqual(mensajes[1], mensajes[0])
+        self.assertEqual(mensajes[2], saludo + "\n\nPuedo ayudarte.\n\n-OSai")
+        self.assertEqual(mensajes[3], "Retomo tu consulta.\n\n-OSai")
 
 
 def _firmar(cuerpo: bytes, event_id: str, timestamp: str, secreto: str | None = None,
@@ -272,6 +311,395 @@ class PruebasDeProtecciónDeSecretos(unittest.TestCase):
 
         self.assertIn("[evt_abc]", capturado[0])
         self.assertIn("[-]", capturado[1])
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+#  PRUEBAS DEL HANDOFF — ¿se pisan el agente y una persona?
+# ═══════════════════════════════════════════════════════════════════════════════
+
+
+class PruebasDeHandoff(unittest.TestCase):
+    """La regla del handoff:
+
+    Una conversación tiene UN dueño (el agente o una persona) y el agente solo
+    responde mientras es suya. Estas pruebas comprueban:
+      · un envío de una persona aparta al agente (sentVia null o "human")
+      · un envío de la API o de una automatización NO lo aparta
+      · el apartado caduca solo, pasadas HANDOFF_TTL (red de seguridad)
+    """
+
+    def setUp(self):
+        # Estado compartido del módulo: se limpia para que cada prueba parta de cero.
+        main._memory.clear()
+        main._dueno_memoria.clear()
+        if main._redis is not None:
+            try:
+                main._redis.delete(main.CLAVE_DUENO + "wa:15550100101")
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _payload_sent(self, sent_via):
+        """Un `message.sent` con la forma REAL que manda Zernio (capturada en producción)."""
+        return {
+            "id": "evt_handoff", "type": "message.sent", "apiVersion": 2,
+            "createdAt": "2026-01-01T00:00:00.000Z",
+            "data": {
+                "conversation": {"id": "conversation-test",
+                                 "platformConversationId": "15550100101",
+                                 "participantId": "15550100101",
+                                 "contactId": "contact-test"},
+                "object": {"id": "wamid.DE_PRUEBA", "conversationId": "conversation-test",
+                           "accountId": "account-test", "platform": "whatsapp",
+                           "direction": "outgoing", "message": "respuesta de prueba",
+                           "sentVia": sent_via},
+            },
+        }
+
+    def _cabeceras(self, event_id="evt_handoff"):
+        return {"webhook-id": event_id,
+                "webhook-timestamp": str(int(main.time.time())),
+                "webhook-signature": "no-se-valida-aqui"}
+
+    # ── una persona aparta al agente ──────────────────────────────────────────
+
+    def test_respuesta_desde_la_app_aparta_al_agente(self):
+        """La app y WhatsApp Web mandan sentVia=null: es una persona."""
+        main._procesar_envio(self._payload_sent(None), self._cabeceras())
+        self.assertTrue(main._dueno_humano("wa:15550100101"))
+
+    def test_respuesta_desde_el_panel_aparta_al_agente(self):
+        """El panel de Zernio manda sentVia=human: también es una persona."""
+        main._procesar_envio(self._payload_sent("human"), self._cabeceras())
+        self.assertTrue(main._dueno_humano("wa:15550100101"))
+
+    def test_el_agente_no_se_confunde_con_una_persona(self):
+        """La respuesta del propio agente llega con sentVia=api: se ignora."""
+        main._procesar_envio(self._payload_sent("api"), self._cabeceras())
+        self.assertFalse(main._dueno_humano("wa:15550100101"))
+
+    def test_las_automatizaciones_no_son_personas(self):
+        for via in ("broadcast", "sequence", "workflow", "comment_automation", "bulk-api"):
+            main._procesar_envio(self._payload_sent(via),
+                                 self._cabeceras(f"evt_handoff_{via}"))
+        self.assertFalse(main._dueno_humano("wa:15550100101"))
+
+    def test_envio_sin_conversacion_no_cambia_nada(self):
+        """Sin participante conocido no hay a quién apartar: se ignora."""
+        payload = self._payload_sent(None)
+        payload["data"]["conversation"] = {}
+        main._procesar_envio(payload, self._cabeceras())
+        self.assertFalse(main._dueno_humano("wa:15550100101"))
+
+    # ── la devolución por tiempo ──────────────────────────────────────────────
+
+    def test_el_apartado_caduca_solo(self):
+        """Pasadas HANDOFF_TTL sin más respuestas humanas, la conversación vuelve al agente."""
+        main._marcar_dueno_humano("wa:15550100101", ahora=1000.0)
+        self.assertTrue(main._dueno_humano("wa:15550100101", ahora=1000.0))
+        self.assertTrue(main._dueno_humano("wa:15550100101", ahora=1000.0 + main.HANDOFF_TTL - 1))
+        self.assertFalse(main._dueno_humano("wa:15550100101", ahora=1000.0 + main.HANDOFF_TTL + 1))
+
+    def test_cada_respuesta_humana_reinicia_el_contador(self):
+        """La persona no pierde la conversación a mitad de la atención."""
+        main._marcar_dueno_humano("wa:15550100101", ahora=1000.0)
+        main._marcar_dueno_humano("wa:15550100101", ahora=1000.0 + main.HANDOFF_TTL - 10)
+        # justo después del vencimiento de la PRIMERA marca, la segunda sigue viva
+        self.assertTrue(main._dueno_humano("wa:15550100101", ahora=1000.0 + main.HANDOFF_TTL + 5))
+
+
+class PruebasDeControlHandoff(unittest.TestCase):
+    """Órdenes explícitas por el contacto y por Telegram privado."""
+
+    class RedisFalso:
+        def __init__(self):
+            self.valores = {}
+            self.ttls = {}
+
+        def set(self, key, value, ex=None, nx=False):
+            if nx and key in self.valores:
+                return False
+            self.valores[key] = str(value)
+            self.ttls[key] = ex if ex is not None else -1
+            return True
+
+        def get(self, key):
+            return self.valores.get(key)
+
+        def ttl(self, key):
+            return self.ttls.get(key, -2)
+
+        def delete(self, *keys):
+            borradas = 0
+            for key in keys:
+                if key in self.valores:
+                    borradas += 1
+                    self.valores.pop(key, None)
+                    self.ttls.pop(key, None)
+            return borradas
+
+        def xadd(self, key, fields, **kwargs):
+            self.valores.setdefault(key, []).append(fields)
+            return str(len(self.valores[key]))
+
+        def scan_iter(self, match=None, count=100):
+            import fnmatch
+            for key in list(self.valores):
+                if match is None or fnmatch.fnmatch(key, match):
+                    yield key
+
+
+    def setUp(self):
+        self.redis_anterior = main._redis
+        self.allowed_anterior = os.environ.get("TELEGRAM_ALLOWED_USERS")
+        self.redis_falso = self.RedisFalso()
+        main._redis = self.redis_falso
+        main._memory.clear()
+        main._dueno_memoria.clear()
+        main._handoff_meta_memoria.clear()
+
+    def tearDown(self):
+        main._redis = self.redis_anterior
+        main._dueno_memoria.clear()
+        main._handoff_meta_memoria.clear()
+        if self.allowed_anterior is None:
+            os.environ.pop("TELEGRAM_ALLOWED_USERS", None)
+        else:
+            os.environ["TELEGRAM_ALLOWED_USERS"] = self.allowed_anterior
+
+    class RespuestaTelegramFalsa:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {"ok": True}
+
+    class ClienteTelegramFalso:
+        def __init__(self):
+            self.mensajes = []
+
+        async def post(self, url, json):
+            self.mensajes.append(json)
+            return PruebasDeControlHandoff.RespuestaTelegramFalsa()
+
+    async def _enviar_orden_zernio(self, texto, event_id, standby=False):
+        payload = {
+            "id": event_id,
+            "type": "message.received",
+            "data": {
+                "object": {
+                    "platform": "whatsapp", "direction": "incoming", "message": texto,
+                    "conversationId": "conv-de-prueba", "senderId": "59100000001",
+                    "senderName": "Cliente de prueba", "senderPhoneNumber": "59100000001",
+                },
+                "metadata": {"standby": standby},
+            },
+        }
+        raw = json.dumps(payload, ensure_ascii=False).encode()
+        timestamp = str(int(__import__("time").time()))
+        headers = {
+            "webhook-id": event_id,
+            "webhook-timestamp": timestamp,
+            "webhook-signature": _firmar(raw, event_id, timestamp,
+                                          secreto=main.ZERNIO_V2_SECRET),
+        }
+        transporte = httpx.ASGITransport(app=main.app)
+        async with httpx.AsyncClient(transport=transporte, base_url="http://test") as cliente:
+            return await cliente.post("/webhooks/zernio", content=raw, headers=headers)
+
+    def test_contacto_puede_pedir_osai_mientras_hay_handoff_y_standby(self):
+        sesion = "wa:59100000001"
+        main._marcar_dueno_humano(sesion)
+
+        respuesta = asyncio.run(self._enviar_orden_zernio(
+            "chatear con OSai", "evt-volver-osai", standby=True,
+        ))
+
+        self.assertEqual(respuesta.status_code, 202)
+        self.assertFalse(main._dueno_humano(sesion))
+        self.assertEqual(len(self.redis_falso.valores[main.COLA]), 1)
+
+    def test_contacto_puede_pedir_humano_y_queda_encolado(self):
+        sesion = "wa:59100000001"
+
+        respuesta = asyncio.run(self._enviar_orden_zernio(
+            "Quiero hablar con una persona", "evt-pedir-humano", standby=True,
+        ))
+
+        self.assertEqual(respuesta.status_code, 202)
+        self.assertTrue(main._dueno_humano(sesion))
+        self.assertEqual(len(self.redis_falso.valores[main.COLA]), 1)
+        filas = main._listar_handoffs()
+        self.assertEqual(filas[0]["nombre"], "Cliente de prueba")
+
+    def test_pedido_osai_se_confirma_sin_llamar_al_modelo(self):
+        evt = main.Evento(
+            event_id="evt-control-osai", tipo="message.received", plataforma="whatsapp",
+            direccion="incoming", text="chatear con OSai", conversation_id="conv-1",
+            identidad="59100000001", nombre="Usuario de prueba", telefono="59100000001", standby=False,
+        )
+        main._marcar_dueno_humano(evt.session_key)
+        enviar = AsyncMock()
+
+        with patch.object(main, "_send_to_zernio", enviar):
+            with patch.object(main, "enviar_telegram", AsyncMock()):
+                asyncio.run(main._procesar_orden_del_contacto(evt, "osai"))
+
+        self.assertFalse(main._dueno_humano(evt.session_key))
+        self.assertEqual(enviar.await_args.args[1:], (
+            "conv-1", "Listo, OSai retoma la conversación. ¿En qué puedo ayudarte?",
+            "reply:evt-control-osai",
+        ))
+
+    def test_pedido_humano_se_confirma_y_escala_sin_llamar_al_modelo(self):
+        evt = main.Evento(
+            event_id="evt-control-humano", tipo="message.received", plataforma="whatsapp",
+            direccion="incoming", text="chatear con humano", conversation_id="conv-1",
+            identidad="59100000001", nombre="Usuario de prueba", telefono="59100000001", standby=False,
+        )
+        enviar = AsyncMock()
+        notificar = AsyncMock(return_value=True)
+
+        with patch.object(main, "_send_to_zernio", enviar):
+            with patch.object(main, "enviar_telegram", notificar):
+                asyncio.run(main._procesar_orden_del_contacto(evt, "humano"))
+
+        self.assertTrue(main._dueno_humano(evt.session_key))
+        self.assertTrue(notificar.await_args.args[0].startswith("🙋 El contacto solicitó atención humana"))
+        self.assertEqual(enviar.await_args.args[1:], (
+            "conv-1", "Gracias. Avisaremos a una persona del equipo para que continúe tu atención.",
+            "reply:evt-control-humano",
+        ))
+
+    def test_lista_privada_muestra_nombre_y_comando_de_seleccion(self):
+        os.environ["TELEGRAM_ALLOWED_USERS"] = "4242"
+        main._guardar_handoff_metadata("wa:59100000001", nombre="Cliente de prueba",
+                                       telefono="59100000001")
+        main._marcar_dueno_humano("wa:59100000001")
+        cliente = self.ClienteTelegramFalso()
+        update = {"message": {"from": {"id": 4242},
+                               "chat": {"id": 4242, "type": "private"},
+                               "text": "/osai lista"}}
+
+        asyncio.run(worker._procesar_actualizacion_telegram(update, self.redis_falso, cliente))
+
+        self.assertEqual(len(cliente.mensajes), 1)
+        self.assertIn("Cliente de prueba", cliente.mensajes[0]["text"])
+        self.assertIn("/osai 59100000001", cliente.mensajes[0]["text"])
+
+    def test_sondeo_no_se_activa_si_reutiliza_el_token_de_avisos(self):
+        os.environ["TELEGRAM_ALLOWED_USERS"] = "4242"
+        parar = asyncio.Event()
+
+        with patch.object(main, "TELEGRAM_TOKEN", "mismo-token"):
+            with patch.object(worker, "TELEGRAM_CONTROL_TOKEN", "mismo-token"):
+                asyncio.run(worker._sondear_telegram_control(self.redis_falso, parar))
+
+        self.assertNotIn(worker.TELEGRAM_OFFSET_KEY, self.redis_falso.valores)
+
+    def test_no_autorizado_o_grupo_no_puede_liberar(self):
+        os.environ["TELEGRAM_ALLOWED_USERS"] = "4242"
+        sesion = "wa:59100000001"
+        main._marcar_dueno_humano(sesion)
+        cliente = self.ClienteTelegramFalso()
+        update = {"message": {"from": {"id": 9999},
+                               "chat": {"id": 9999, "type": "private"},
+                               "text": "/osai 59100000001"}}
+        asyncio.run(worker._procesar_actualizacion_telegram(update, self.redis_falso, cliente))
+        self.assertTrue(main._dueno_humano(sesion))
+        self.assertEqual(cliente.mensajes, [])
+
+        update["message"]["from"]["id"] = 4242
+        update["message"]["chat"] = {"id": -100, "type": "group"}
+        asyncio.run(worker._procesar_actualizacion_telegram(update, self.redis_falso, cliente))
+        self.assertTrue(main._dueno_humano(sesion))
+        self.assertEqual(cliente.mensajes, [])
+
+    def test_usuario_autorizado_libera_solo_el_numero_elegido(self):
+        os.environ["TELEGRAM_ALLOWED_USERS"] = "4242"
+        una, otra = "wa:59100000001", "wa:59100000002"
+        main._marcar_dueno_humano(una)
+        main._marcar_dueno_humano(otra)
+        cliente = self.ClienteTelegramFalso()
+        update = {"message": {"from": {"id": 4242},
+                               "chat": {"id": 4242, "type": "private"},
+                               "text": "/osai 59100000001 Cliente de prueba"}}
+
+        asyncio.run(worker._procesar_actualizacion_telegram(update, self.redis_falso, cliente))
+
+        self.assertFalse(main._dueno_humano(una))
+        self.assertTrue(main._dueno_humano(otra))
+        self.assertEqual(len(cliente.mensajes), 1)
+        self.assertIn("devuelta a OSai", cliente.mensajes[0]["text"])
+
+    def test_reconoce_peticiones_explicitas_de_humano(self):
+        for frase in (
+            "chatear con humano",
+            "Quiero hablar con una persona, por favor.",
+            "hablar con un asesor",
+        ):
+            with self.subTest(frase=frase):
+                self.assertEqual(main._clasificar_comando_handoff(frase), "humano")
+
+    def test_reconoce_peticiones_explicitas_de_osai(self):
+        for frase in (
+            "chatear con OSai",
+            "hablar con la IA",
+            "Quiero volver a chatear con OSai.",
+        ):
+            with self.subTest(frase=frase):
+                self.assertEqual(main._clasificar_comando_handoff(frase), "osai")
+
+    def test_no_interpreta_menciones_o_negaciones_como_orden(self):
+        for frase in (
+            "No quiero hablar con un humano",
+            "Mi amigo escribió chatear con OSai",
+            "¿Hay un humano disponible?",
+        ):
+            with self.subTest(frase=frase):
+                self.assertIsNone(main._clasificar_comando_handoff(frase))
+
+    def test_parsea_lista_y_numero_con_espacios_en_formato_privado(self):
+        self.assertEqual(main._parsear_comando_telegram("/osai lista"), ("lista", None))
+        self.assertEqual(
+            main._parsear_comando_telegram("/osai 59100000001 Cliente de prueba"),
+            ("retomar", "59100000001"),
+        )
+        self.assertEqual(
+            main._parsear_comando_telegram("/osai@OsaiControlBot 59100000001"),
+            ("retomar", "59100000001"),
+        )
+
+    def test_ignora_un_numero_ambiguo_o_comando_no_permitido(self):
+        self.assertEqual(main._parsear_comando_telegram("/osai todos"), ("ayuda", None))
+        self.assertEqual(main._parsear_comando_telegram("/osai 123"), ("ayuda", None))
+        self.assertIsNone(main._parsear_comando_telegram("/start"))
+
+    def test_lista_handoffs_con_nombre_y_tiempo_restante(self):
+        sesion = "wa:59100000001"
+        main._guardar_handoff_metadata(
+            sesion, nombre="Cliente de prueba", telefono="59100000001",
+            conversation_id="conv-1",
+        )
+        main._marcar_dueno_humano(sesion)
+
+        filas = main._listar_handoffs()
+
+        self.assertEqual(len(filas), 1)
+        self.assertEqual(filas[0]["session_key"], sesion)
+        self.assertEqual(filas[0]["nombre"], "Cliente de prueba")
+        self.assertEqual(filas[0]["telefono"], "59100000001")
+        self.assertGreater(filas[0]["segundos_restantes"], 0)
+
+    def test_liberar_una_conversacion_no_libera_las_demas(self):
+        una, otra = "wa:59100000001", "wa:59100000002"
+        main._marcar_dueno_humano(una)
+        main._marcar_dueno_humano(otra)
+
+        self.assertTrue(main._liberar_dueno_humano(una))
+
+        self.assertFalse(main._dueno_humano(una))
+        self.assertTrue(main._dueno_humano(otra))
+        self.assertEqual(main._listar_handoffs()[0]["session_key"], otra)
 
 
 if __name__ == "__main__":

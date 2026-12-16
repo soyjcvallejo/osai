@@ -11,6 +11,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY main.py .
 COPY worker.py .
 COPY logutil.py .
+COPY config.py .
 
 RUN useradd --uid 10001 --create-home app
 USER app

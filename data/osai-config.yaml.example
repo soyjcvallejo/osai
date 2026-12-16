@@ -1,0 +1,9 @@
+# Configuración operativa de OSai. Copia este archivo a data/osai-config.yaml.
+# No pongas aquí claves API ni tokens; esos siguen en data/.env.
+
+version: 1
+
+handoff:
+  # Tras este tiempo sin respuestas humanas, OSai retoma la conversación.
+  # Cada nueva respuesta humana reinicia el contador.
+  minutos_sin_respuesta_humana: 120
