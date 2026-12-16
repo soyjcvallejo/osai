@@ -66,6 +66,7 @@ import sys        # para leer los argumentos de la línea de comandos
 import time       # para medir cuánto tarda cada turno
 
 import redis as redis_lib   # la base de datos en memoria donde vive la cola
+import httpx                 # long polling y respuestas del bot privado
 
 # `main` es el archivo del portero. Lo usamos como "caja de herramientas": de ahí
 # sacamos la dirección del agente, las claves, la función de envío a Zernio y el
@@ -104,6 +105,163 @@ REDIS_URL = os.getenv("REDIS_URL", "redis://redis:6379/0")
 # La "pulsera de latido": una nota que renovamos cada vuelta del bucle. Si alguien ve
 # esta nota, es que hay un worker vivo. La usamos en el healthcheck.
 CLAVE_LATIDO = f"osai:worker:{CONSUMIDOR}"
+
+# La recepción de comandos usa un bot propio, separado del que usa Hermes Gateway.
+# Enviar alertas con TELEGRAM_BOT_TOKEN puede compartir bot; el long polling no.
+TELEGRAM_CONTROL_TOKEN = os.getenv("TELEGRAM_CONTROL_BOT_TOKEN", "").strip()
+TELEGRAM_OFFSET_KEY = "osai:telegram-control:update-offset"
+TELEGRAM_POLL_SECONDS = 20
+TELEGRAM_CONTROL_API = f"https://api.telegram.org/bot{TELEGRAM_CONTROL_TOKEN}"
+
+
+def _usuarios_telegram_permitidos() -> set[str]:
+    """Lee IDs numéricos autorizados; no se confía en nombres de usuario modificables."""
+    return {parte.strip() for parte in os.getenv("TELEGRAM_ALLOWED_USERS", "").split(",")
+            if parte.strip().isdigit()}
+
+
+def _trocear_mensajes(texto: str, maximo: int = 3500) -> list[str]:
+    """Divide listas largas sin cortar una línea salvo que esta sea enorme."""
+    resultado: list[str] = []
+    actual = ""
+    for linea in texto.splitlines() or [texto]:
+        if actual and len(actual) + len(linea) + 1 > maximo:
+            resultado.append(actual)
+            actual = ""
+        while len(linea) > maximo:
+            if actual:
+                resultado.append(actual)
+                actual = ""
+            resultado.append(linea[:maximo])
+            linea = linea[maximo:]
+        actual = f"{actual}\n{linea}" if actual else linea
+    if actual:
+        resultado.append(actual)
+    return resultado or ["—"]
+
+
+def _formatear_lista_handoffs(filas: list[dict]) -> list[str]:
+    if not filas:
+        return ["No hay conversaciones activas en handoff."]
+    lineas = [f"Handoffs activos: {len(filas)}. Para devolver uno a OSai, copia /osai <número>.\n"]
+    for fila in filas:
+        segundos = int(fila["segundos_restantes"])
+        minutos = (segundos + 59) // 60
+        telefono = str(fila["telefono"])
+        digitos = "".join(c for c in telefono if c.isdigit())
+        if not digitos:
+            digitos = "".join(c for c in str(fila["session_key"]) if c.isdigit())
+        lineas.append(
+            f"• {fila['nombre']} — {telefono}\n"
+            f"  Vence en ~{minutos} min. Selección exacta: /osai {digitos}\n"
+        )
+    return _trocear_mensajes("\n".join(lineas))
+
+
+async def _telegram_enviar(cliente: httpx.AsyncClient, chat_id: int | str, texto: str) -> None:
+    respuesta = await cliente.post(
+        TELEGRAM_CONTROL_API + "/sendMessage",
+        json={"chat_id": chat_id, "text": texto},
+    )
+    respuesta.raise_for_status()
+    datos = respuesta.json()
+    if not datos.get("ok"):
+        raise RuntimeError("Telegram no aceptó el mensaje")
+
+
+async def _procesar_actualizacion_telegram(update: dict, r: redis_lib.Redis,
+                                            cliente: httpx.AsyncClient) -> None:
+    """Solo atiende comandos de usuarios permitidos en conversaciones privadas."""
+    mensaje = update.get("message") or {}
+    remitente = mensaje.get("from") or {}
+    chat = mensaje.get("chat") or {}
+    if chat.get("type") != "private":
+        return
+    if str(remitente.get("id", "")) not in _usuarios_telegram_permitidos():
+        return
+    comando = ingreso._parsear_comando_telegram(mensaje.get("text"))
+    if comando is None:
+        return
+    accion, numero = comando
+    if accion == "lista":
+        respuestas = _formatear_lista_handoffs(ingreso._listar_handoffs())
+    elif accion == "retomar" and numero:
+        filas = ingreso._listar_handoffs()
+        coinciden = {
+            fila["session_key"]: fila for fila in filas
+            if "".join(c for c in str(fila["telefono"]) if c.isdigit()) == numero
+            or "".join(c for c in str(fila["session_key"]) if c.isdigit()) == numero
+        }
+        if not coinciden:
+            respuestas = ["No encuentro un handoff activo con ese número. Usa /osai lista para ver los disponibles."]
+        elif len(coinciden) > 1:
+            respuestas = ["El número coincide con más de una conversación. No cambié ninguna; revisa /osai lista."]
+        else:
+            fila = next(iter(coinciden.values()))
+            if ingreso._liberar_dueno_humano(fila["session_key"]):
+                respuestas = [f"✅ Conversación devuelta a OSai: {fila['nombre']} — {fila['telefono']}. Los próximos mensajes los atenderá la IA."]
+            else:
+                respuestas = ["Ese handoff ya venció o fue devuelto. Actualiza la lista con /osai lista."]
+    else:
+        respuestas = ["Uso: /osai lista para ver handoffs, o /osai <número> para devolver uno a OSai."]
+
+    chat_id = chat.get("id")
+    if chat_id is None:
+        return
+    for texto in respuestas:
+        await _telegram_enviar(cliente, chat_id, texto)
+
+
+async def _sondear_telegram_control(r: redis_lib.Redis, parar: asyncio.Event) -> None:
+    """Long polling del bot dedicado a comandos; no bloquea la cola."""
+    if not TELEGRAM_CONTROL_TOKEN or not _usuarios_telegram_permitidos():
+        log.info("control Telegram inactivo: falta token del bot de control o usuarios autorizados")
+        return
+    if TELEGRAM_CONTROL_TOKEN == ingreso.TELEGRAM_TOKEN:
+        log.error("control Telegram desactivado: usa un token distinto del bot de avisos/Hermes")
+        return
+
+    clave_offset = TELEGRAM_OFFSET_KEY
+    async with httpx.AsyncClient(timeout=httpx.Timeout(35.0)) as cliente:
+        while not parar.is_set():
+            try:
+                guardado = r.get(clave_offset)
+                if guardado is None:
+                    # El primer arranque descarta órdenes históricas pendientes; el control
+                    # comienza limpio y el usuario puede volver a enviar un comando actual.
+                    respuesta = await cliente.get(
+                        TELEGRAM_CONTROL_API + "/getUpdates",
+                        params={"offset": -1, "limit": 1, "timeout": 0,
+                                "allowed_updates": json.dumps(["message"])},
+                    )
+                    respuesta.raise_for_status()
+                    datos = respuesta.json()
+                    if not datos.get("ok"):
+                        raise RuntimeError("Telegram rechazó getUpdates")
+                    pendientes = datos.get("result") or []
+                    offset = max((int(u["update_id"]) for u in pendientes), default=-1) + 1
+                    r.set(clave_offset, str(offset))
+                else:
+                    offset = int(guardado)
+
+                respuesta = await cliente.get(
+                    TELEGRAM_CONTROL_API + "/getUpdates",
+                    params={"offset": offset, "timeout": TELEGRAM_POLL_SECONDS,
+                            "allowed_updates": json.dumps(["message"])},
+                )
+                respuesta.raise_for_status()
+                datos = respuesta.json()
+                if not datos.get("ok"):
+                    raise RuntimeError("Telegram rechazó getUpdates")
+                for update in datos.get("result") or []:
+                    await _procesar_actualizacion_telegram(update, r, cliente)
+                    offset = int(update["update_id"]) + 1
+                    r.set(clave_offset, str(offset))
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # no mostrar excepción: puede incluir URL con token
+                log.warning("sondeo de Telegram falló (%s); se reintentará", type(exc).__name__)
+                await asyncio.sleep(3)
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -354,6 +512,7 @@ async def bucle() -> None:
             pass
 
     log.info("worker %s escuchando en %s (grupo %s)", CONSUMIDOR, COLA, GRUPO)
+    control_telegram = asyncio.create_task(_sondear_telegram_control(r, parar))
 
     while not parar.is_set():
         # 1) Decir que seguimos vivos. La nota caduca sola a los 45 s, así que si este
@@ -387,6 +546,8 @@ async def bucle() -> None:
             for msg_id, campos in mensajes:
                 await atender(r, msg_id, campos)
 
+    control_telegram.cancel()
+    await asyncio.gather(control_telegram, return_exceptions=True)
     log.info("worker %s detenido", CONSUMIDOR)
 
 

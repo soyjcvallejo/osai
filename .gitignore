@@ -78,12 +78,13 @@
 #
 #  `data/` NO se publica —ahí viven las conversaciones de los clientes, las
 #  credenciales y la memoria del agente—. Lo único que sale de dentro son estas
-#  tres plantillas, que documentan QUÉ hay que configurar sin revelar NINGÚN
+#  cuatro plantillas, que documentan QUÉ hay que configurar sin revelar NINGÚN
 #  valor real.
 #
 !data/.env.example
 !data/SOUL.md.example
 !data/config.yaml.example
+!data/osai-config.yaml.example
 
 
 # ── 4. Volver a EXCLUIR lo que no queremos ni dentro de lo permitido ────────
@@ -110,7 +111,8 @@
 #
 #    .env, data/.env          Claves de API, tokens de Telegram, secretos
 #    data/SOUL.md             La personalidad del agente: el prompt del sistema
-#    data/config.yaml         La configuración real del despliegue
+#    data/config.yaml         La configuración real del despliegue de Hermes
+#    data/osai-config.yaml    La configuración operativa real de OSai
 #    data/state.db            LAS CONVERSACIONES DE LOS CLIENTES
 #    data/auth.json           Credenciales de servicios conectados
 #    data/credentials/        Idem

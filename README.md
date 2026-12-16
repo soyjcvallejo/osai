@@ -175,6 +175,7 @@ registros distintos sin saber cuál es cuál.
 │   ├── requirements.txt
 │   ├── main.py                     ← el portero: recibe, valida y encola
 │   ├── worker.py                   ← el worker: saca de la cola y responde
+│   ├── config.py                   ← carga y valida parámetros operativos de OSai
 │   └── logutil.py                  ← el registro con seguimiento y protección
 │
 ├── tests/
@@ -188,9 +189,11 @@ registros distintos sin saber cuál es cuál.
     ├── .env.example                ← plantilla: claves y tokens
     ├── SOUL.md.example             ← plantilla: la personalidad del agente
     ├── config.yaml.example         ← plantilla: configuración de Hermes
+    ├── osai-config.yaml.example    ← plantilla: comportamiento operativo de OSai
     ├── .env                        ← tus claves reales        (excluido)
     ├── SOUL.md                     ← tu personalidad real     (excluida)
     ├── config.yaml                 ← tu configuración real    (excluida)
+    ├── osai-config.yaml            ← plazos de OSai            (excluido)
     └── state.db, memories/, …      ← conversaciones y memoria (excluidas)
 ```
 
@@ -217,10 +220,12 @@ cd osai
 cp .env.example       .env              # UID y GID del usuario del sistema
 cp data/.env.example  data/.env         # claves y tokens
 cp data/config.yaml.example data/config.yaml
+cp data/osai-config.yaml.example data/osai-config.yaml
 cp data/SOUL.md.example     data/SOUL.md
 
 # 3. Rellenar los valores
 nano data/.env
+nano data/osai-config.yaml  # plazos operativos de OSai; no contiene secretos
 nano data/SOUL.md        # la personalidad de TU agente
 chmod 600 data/.env      # que solo tu usuario pueda leerlo
 
@@ -232,12 +237,52 @@ curl https://tu-dominio/health
 # → {"ok":true,"api":"zernio-v2","redis":true,"secreto_configurado":true}
 ```
 
-Las tres plantillas de `data/` llevan cada decisión comentada: qué es cada variable,
+Las cuatro plantillas de `data/` llevan cada decisión comentada: qué es cada variable,
 dónde se obtiene y por qué importa.
 
 ---
 
 ## Operación del día a día
+
+### Control del handoff
+
+El handoff dura **120 minutos por defecto**, configurables en `data/osai-config.yaml`:
+`handoff.minutos_sin_respuesta_humana`. Cada respuesta humana reinicia ese plazo; si
+no hay más respuestas, la conversación vuelve sola al agente. El valor de entorno
+`HANDOFF_TTL_SECONDS` ya no se lee; elimínalo de `data/.env` si aún existe.
+
+El contacto también puede elegir el modo con un mensaje breve y explícito:
+
+- `chatear con humano` / `hablar con una persona`: OSai pausa la atención, confirma
+  la solicitud y avisa al equipo por Telegram.
+- `chatear con OSai` / `chatear con la IA`: OSai retoma la conversación y confirma
+  el cambio. No llama al modelo hasta el siguiente mensaje del contacto.
+
+Las frases se reconocen solo cuando constituyen el mensaje completo; una mención
+incidental o una negación no cambia el modo.
+
+**Presentación y firma en WhatsApp.** En el primer envío de OSai por conversación dentro de una ventana de 24 horas, el cliente recibe `https://www.opensupport.com.bo/r/OSai` en la primera línea y la presentación debajo. Si el primer mensaje es una confirmación de atención humana, se presenta y confirma en el mismo mensaje. El worker registra el primer envío aceptado en Redis (`osai:presentacion:{conversation_id}`); un fallo HTTP no consume la presentación. Todos los textos salientes de OSai terminan en `-OSai`, incluso las confirmaciones de handoff y handback. No se modifican los mensajes escritos por personas ni los avisos privados de Telegram.
+
+Para administrar los handoffs desde Telegram, usa el **bot privado de control de OSai**
+(un bot separado creado con @BotFather; no uses el bot de Hermes Gateway):
+
+```text
+/osai lista
+/osai 59100000001
+```
+
+La lista muestra nombre, número y tiempo restante. El segundo comando devuelve a
+OSai **solo** la conversación del número exacto; no hay acción masiva. Solo se
+aceptan comandos en chats privados de los IDs numéricos incluidos en
+`TELEGRAM_ALLOWED_USERS`; grupos y otros usuarios no reciben respuesta. Inicia el
+chat del bot de control una vez con `/start`.
+
+El token del bot de control va en `TELEGRAM_CONTROL_BOT_TOKEN` dentro de `data/.env`;
+no lo compartas por el chat. Es un token distinto del bot de Hermes Gateway, porque
+Telegram no permite dos sondeos simultáneos por bot. El bot existente puede seguir
+usándose para avisos salientes. Si `TELEGRAM_CONTROL_BOT_TOKEN` está vacío, los avisos
+siguen funcionando y los comandos quedan desactivados. El primer arranque descarta
+órdenes antiguas pendientes para empezar con una bandeja limpia.
 
 ### Desplegar un cambio
 
