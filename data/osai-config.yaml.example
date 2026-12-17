@@ -1,5 +1,6 @@
 # Configuración operativa de OSai. Copia este archivo a data/osai-config.yaml.
 # No pongas aquí claves API ni tokens; esos siguen en data/.env.
+# Esta plantilla sí se versiona; el archivo real data/osai-config.yaml no se sube a Git.
 
 version: 1
 
@@ -7,3 +8,27 @@ handoff:
   # Tras este tiempo sin respuestas humanas, OSai retoma la conversación.
   # Cada nueva respuesta humana reinicia el contador.
   minutos_sin_respuesta_humana: 120
+
+presentacion:
+  # Selecciona qué saludo de apertura usar: `cliente` o `open_support`.
+  # El enlace y el saludo se añaden al primer envío durante el plazo de recuerdo configurado.
+  perfil_inicial: cliente
+  url_inicial: "https://www.opensupport.com.bo/r/OSai"
+
+  # Redis recuerda que ya se presentó durante este plazo; al vencer, el saludo puede reaparecer.
+  # 24 horas conserva el comportamiento actual y se puede ajustar por instalación.
+  horas_recordar_presentacion: 24
+
+  # La firma se añade una sola vez al final de cada respuesta de OSai.
+  # No repitas este valor como firma fija en SOUL.md: el envío lo coloca el código.
+  firma: "-OSai✨"
+
+  # Valores que sustituyen las variables de las dos plantillas inferiores.
+  nombre_agente: "OSai"
+  empresa_cliente: "Nombre de la empresa cliente"
+  empresa_desarrolladora: "Open Support"
+
+  # Para cada cliente, <<CLIENTE>> se reemplaza por empresa_cliente.
+  # <<AGENTE>> y <<DESARROLLADOR>> se reemplazan por los valores de arriba.
+  mensaje_inicial_cliente: "Hola, soy <<AGENTE>>, el agente autónomo de <<CLIENTE>>, desarrollado por <<DESARROLLADOR>>."
+  mensaje_inicial_open_support: "Hola, soy <<AGENTE>>, el agente autónomo de <<DESARROLLADOR>>."

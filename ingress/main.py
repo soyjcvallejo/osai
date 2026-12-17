@@ -113,7 +113,7 @@ from typing import Any, Mapping             # solo para anotaciones de tipos
 import httpx                                    # cliente HTTP: para llamar a otros servicios
 from fastapi import BackgroundTasks, FastAPI, Request, Response   # el servidor web
 from logutil import configurar, turno           # nuestro registro con seguimiento por turno
-from config import cargar_handoff_ttl          # ajustes operativos propios de OSai
+from config import cargar_handoff_ttl, cargar_presentacion  # ajustes operativos propios de OSai
 
 
 # Prepara el registro de actividad (los "logs"). A partir de aquí, cada línea que se
@@ -223,6 +223,7 @@ COLA_MAXLEN = int(os.getenv("COLA_MAXLEN", "10000"))
 # humana reinicia el contador; pasado el plazo sin más respuestas humanas, la
 # conversación vuelve sola al agente (red de seguridad). La plantilla usa 120 min.
 HANDOFF_TTL = cargar_handoff_ttl()
+PRESENTACION = cargar_presentacion()
 if "HANDOFF_TTL_SECONDS" in os.environ:
     log.warning(
         "HANDOFF_TTL_SECONDS ya no se usa; configura handoff.minutos_sin_respuesta_humana "
@@ -829,35 +830,63 @@ async def _titular_sesion(client: httpx.AsyncClient, session_id: str, titulo: st
 # ═══════════════════════════════════════════════════════════════════════════════
 
 
+def _quitar_firma_final(text: str) -> str:
+    """Retira firmas que haya escrito el modelo para que el código firme una sola vez."""
+    nombre = re.escape(PRESENTACION["nombre_agente"])
+    firma = re.escape(PRESENTACION["firma"])
+    patron = re.compile(
+        rf"(?:\s*(?:{firma}|[-–—]\s*\**{nombre}\**✨?))+\s*$",
+        re.IGNORECASE,
+    )
+    return patron.sub("", text.strip()).rstrip()
+
+
+def _quitar_saludo_inicial(text: str) -> str:
+    """Evita repetir en el primer turno la presentación que añade el código."""
+    nombre = re.escape(PRESENTACION["nombre_agente"])
+    saludos = (
+        r"(?:¡?\s*hola(?:\s*,\s*(?:buenos\s+d[ií]as|buenas\s+tardes|"
+        r"buenas\s+noches))?|buenos\s+d[ií]as|buenas\s+tardes|buenas\s+noches)"
+    )
+    cuerpo = text.strip()
+    presentacion_repetida = re.compile(
+        rf"^(?:(?:{saludos})[.!?… ,\s]*)*(?:soy|me llamo)\s+"
+        rf"\**{nombre}\**\b[^.!?\n]*[.!?…]?\s*",
+        re.IGNORECASE,
+    )
+    cuerpo = presentacion_repetida.sub("", cuerpo, count=1)
+    saludo_solo = re.compile(rf"^(?:{saludos})(?:[.!?…]+|\s+|$)\s*", re.IGNORECASE)
+    cuerpo = saludo_solo.sub("", cuerpo, count=1)
+    mensaje = re.escape(PRESENTACION["mensaje_inicial"])
+    cuerpo = re.sub(rf"^{mensaje}\s*", "", cuerpo, count=1, flags=re.IGNORECASE)
+    return cuerpo.strip()
+
+
 async def _send_to_zernio(client: httpx.AsyncClient, conversation_id: str, text: str,
                           idem_key: str) -> None:
-    """Manda el texto de respuesta al cliente, por medio de Zernio.
+    """Aplica enlace/saludo de apertura y firma en el último punto de envío al cliente.
 
-    `idem_key` viaja como cabecera `Idempotency-Key` para que, si el worker reintenta
-    el turno, Zernio reconozca el envío repetido y no le llegue al cliente el mismo
-    mensaje dos veces. Es la segunda red de seguridad, junto con la del agente.
+    El enlace y la presentación se muestran durante la ventana de recuerdo configurada;
+    vencida esa marca, pueden reaparecer. La firma se añade a cada mensaje. Centralizar
+    este formato aquí cubre respuestas del modelo y mensajes fijos.
 
-    Aquí SÍ propagamos los errores (no hay try/except): si no se pudo enviar, el
-    worker tiene que enterarse para reintentar.
+    `idem_key` viaja a Zernio como `Idempotency-Key`, para que un reintento del worker no
+    duplique el envío. Los errores HTTP se propagan para que el worker pueda reintentar.
     """
-    # El worker procesa un envío a la vez. Guardamos el evento tras el 2xx:
-    # un envío fallido no consume el saludo y su reintento conserva el formato.
     clave = f"osai:presentacion:{conversation_id}"
     if _redis is None:
         raise RuntimeError("No se puede comprobar la presentación sin Redis; reintentar el envío")
     primero = _redis.get(clave)
-    cuerpo = re.sub(r"(?:\s*\n\s*[*_]*[-–—]?\s*OSai[*_]*\s*)+$", "", text.strip(), flags=re.I)
+    cuerpo = _quitar_firma_final(text)
+    # Un reintento del mismo evento conserva la presentación; solo se marca tras 2xx.
     if primero is None or primero == idem_key:
-        enlace = "https://www.opensupport.com.bo/r/OSai"
-        presentacion = "Hola, soy OSai, el agente autónomo de Open Support."
-        patron_presentacion = re.compile(
-            r"^(?:hola[!¡,.\s]*)?soy\s+\**OSai\**[,]?\s+el agente autónomo de Open Support\.?\s*",
-            re.IGNORECASE,
+        cuerpo = _quitar_saludo_inicial(cuerpo)
+        cuerpo = cuerpo.removeprefix(PRESENTACION["url"]).lstrip()
+        cuerpo = PRESENTACION["url"] + "\n" + PRESENTACION["mensaje_inicial"] + (
+            "\n\n" + cuerpo if cuerpo else ""
         )
-        cuerpo = cuerpo.removeprefix(enlace).lstrip()
-        cuerpo = patron_presentacion.sub("", cuerpo, count=1).lstrip()
-        cuerpo = enlace + "\n" + presentacion + ("\n\n" + cuerpo if cuerpo else "")
-    text = cuerpo.rstrip() + "\n\n-OSai"
+    cuerpo = cuerpo.rstrip()
+    text = f"{cuerpo}\n\n{PRESENTACION['firma']}" if cuerpo else PRESENTACION["firma"]
     sent = await client.post(
         ZERNIO_API_BASE + ZERNIO_SEND_PATH,
         headers={"Authorization": f"Bearer {ZERNIO_KEY}", "Idempotency-Key": idem_key},
@@ -865,8 +894,12 @@ async def _send_to_zernio(client: httpx.AsyncClient, conversation_id: str, text:
     )
     sent.raise_for_status()
     if primero is None:
-        _redis.set(clave, idem_key, ex=86400, nx=True)
-
+        _redis.set(
+            clave,
+            idem_key,
+            ex=PRESENTACION["horas_recordar_presentacion"] * 3600,
+            nx=True,
+        )
 
 # ═══════════════════════════════════════════════════════════════════════════════
 #  SECCIÓN 7 — AVISAR A UNA PERSONA (derivación)

@@ -84,14 +84,22 @@ class TestFormatoCliente(unittest.IsolatedAsyncioTestCase):
                     ("chat-prueba", "uno", "Avisaremos al equipo."),
                     ("chat-prueba", "uno", "Avisaremos al equipo."),
                     ("otro-chat", "dos", "Soy OSai, el agente autónomo de Open Support. Puedo ayudarte."),
-                    ("chat-prueba", "tres", "Retomo tu consulta.\n— OSai"),
+                    ("chat-prueba", "tres", "Retomo tu consulta. -OSai✨\n\n-OSai✨"),
+                    ("chat-duplicado", "cuatro", "Hola, buenas tardes. Soy OSai, el agente autónomo de Open Support.\n\nSí, tenemos el equipo."),
                 ]:
                     await main._send_to_zernio(cliente, conversacion, texto, evento)
-        saludo = "https://www.opensupport.com.bo/r/OSai\nHola, soy OSai, el agente autónomo de Open Support."
-        self.assertEqual(mensajes[0], saludo + "\n\nAvisaremos al equipo.\n\n-OSai")
-        self.assertEqual(mensajes[1], mensajes[0])
-        self.assertEqual(mensajes[2], saludo + "\n\nPuedo ayudarte.\n\n-OSai")
-        self.assertEqual(mensajes[3], "Retomo tu consulta.\n\n-OSai")
+        saludo = (
+            "https://www.opensupport.com.bo/r/OSai\n"
+            "Hola, soy OSai, el agente autónomo de Nombre de la empresa cliente, desarrollado por Open Support."
+        )
+        esperado = saludo + "\n\n"
+        self.assertEqual(mensajes, [
+            esperado + "Avisaremos al equipo.\n\n-OSai✨",
+            esperado + "Avisaremos al equipo.\n\n-OSai✨",
+            esperado + "Puedo ayudarte.\n\n-OSai✨",
+            "Retomo tu consulta.\n\n-OSai✨",
+            esperado + "Sí, tenemos el equipo.\n\n-OSai✨",
+        ])
 
 
 def _firmar(cuerpo: bytes, event_id: str, timestamp: str, secreto: str | None = None,

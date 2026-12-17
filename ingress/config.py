@@ -1,7 +1,9 @@
-"""Lectura validada de parámetros operativos propios de OSai."""
+"""Carga y valida los ajustes propios de cada instalación de OSai."""
 
 from pathlib import Path
 import os
+import re
+from typing import TypedDict
 
 import yaml
 
@@ -10,8 +12,17 @@ class ConfiguracionInvalida(ValueError):
     """La configuración OSai falta o contiene valores incompatibles."""
 
 
-def cargar_handoff_ttl(ruta: str | Path | None = None) -> int:
-    """Devuelve en segundos el plazo de handoff declarado en el YAML OSai."""
+class Presentacion(TypedDict):
+    perfil: str
+    url: str
+    firma: str
+    nombre_agente: str
+    mensaje_inicial: str
+    horas_recordar_presentacion: int
+
+
+def _cargar_documento(ruta: str | Path | None = None) -> dict:
+    """Lee el YAML común, sin imprimir sus valores, y valida su estructura raíz."""
     archivo = Path(ruta or os.getenv("OSAI_CONFIG_PATH", "/run/osai-config.yaml"))
     try:
         datos = yaml.safe_load(archivo.read_text(encoding="utf-8"))
@@ -21,9 +32,22 @@ def cargar_handoff_ttl(ruta: str | Path | None = None) -> int:
         ) from exc
     except (OSError, UnicodeError, yaml.YAMLError) as exc:
         raise ConfiguracionInvalida(f"no se pudo leer {archivo}: {exc}") from exc
-
     if not isinstance(datos, dict):
         raise ConfiguracionInvalida("la raíz del YAML OSai debe ser un objeto")
+    return datos
+
+
+def _texto_requerido(seccion: dict, clave: str, ruta_clave: str) -> str:
+    """Obtiene texto no vacío para fallar al inicio con un error legible."""
+    valor = seccion.get(clave)
+    if not isinstance(valor, str) or not valor.strip():
+        raise ConfiguracionInvalida(f"{ruta_clave} debe ser un texto no vacío")
+    return valor.strip()
+
+
+def cargar_handoff_ttl(ruta: str | Path | None = None) -> int:
+    """Devuelve en segundos el plazo de handoff declarado en el YAML OSai."""
+    datos = _cargar_documento(ruta)
     handoff = datos.get("handoff")
     if not isinstance(handoff, dict):
         raise ConfiguracionInvalida("falta la sección `handoff` en la configuración OSai")
@@ -34,3 +58,58 @@ def cargar_handoff_ttl(ruta: str | Path | None = None) -> int:
             "handoff.minutos_sin_respuesta_humana debe ser un entero mayor que cero"
         )
     return minutos * 60
+
+
+def cargar_presentacion(ruta: str | Path | None = None) -> Presentacion:
+    """Carga enlace, saludo y firma, resolviendo variables de identidad del YAML."""
+    datos = _cargar_documento(ruta)
+    presentacion = datos.get("presentacion")
+    if not isinstance(presentacion, dict):
+        raise ConfiguracionInvalida("falta la sección `presentacion` en la configuración OSai")
+
+    perfil = _texto_requerido(presentacion, "perfil_inicial", "presentacion.perfil_inicial")
+    if perfil not in {"cliente", "open_support"}:
+        raise ConfiguracionInvalida(
+            "presentacion.perfil_inicial debe ser `cliente` o `open_support`"
+        )
+    url = _texto_requerido(presentacion, "url_inicial", "presentacion.url_inicial")
+    if not url.startswith("https://"):
+        raise ConfiguracionInvalida("presentacion.url_inicial debe comenzar con https://")
+    horas = presentacion.get("horas_recordar_presentacion")
+    if isinstance(horas, bool) or not isinstance(horas, int) or horas <= 0:
+        raise ConfiguracionInvalida(
+            "presentacion.horas_recordar_presentacion debe ser un entero mayor que cero"
+        )
+    firma = _texto_requerido(presentacion, "firma", "presentacion.firma")
+    nombre = _texto_requerido(presentacion, "nombre_agente", "presentacion.nombre_agente")
+    cliente = _texto_requerido(presentacion, "empresa_cliente", "presentacion.empresa_cliente")
+    desarrollador = _texto_requerido(
+        presentacion, "empresa_desarrolladora", "presentacion.empresa_desarrolladora"
+    )
+    plantilla_cliente = _texto_requerido(
+        presentacion, "mensaje_inicial_cliente", "presentacion.mensaje_inicial_cliente"
+    )
+    plantilla_open_support = _texto_requerido(
+        presentacion, "mensaje_inicial_open_support", "presentacion.mensaje_inicial_open_support"
+    )
+
+    plantilla = plantilla_cliente if perfil == "cliente" else plantilla_open_support
+    for variable, valor in (
+        ("<<AGENTE>>", nombre),
+        ("<<CLIENTE>>", cliente),
+        ("<<DESARROLLADOR>>", desarrollador),
+    ):
+        plantilla = plantilla.replace(variable, valor)
+    if re.search(r"<<[^<>]+>>", plantilla):
+        raise ConfiguracionInvalida(
+            "la plantilla del saludo conserva una variable sin resolver"
+        )
+
+    return {
+        "perfil": perfil,
+        "url": url,
+        "firma": firma,
+        "nombre_agente": nombre,
+        "mensaje_inicial": plantilla,
+        "horas_recordar_presentacion": horas,
+    }

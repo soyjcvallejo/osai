@@ -7,7 +7,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "ingress"))
 
-from config import ConfiguracionInvalida, cargar_handoff_ttl  # noqa: E402
+from config import ConfiguracionInvalida, cargar_handoff_ttl, cargar_presentacion  # noqa: E402
 
 
 class PruebasConfiguracionHandoff(unittest.TestCase):
@@ -16,6 +16,58 @@ class PruebasConfiguracionHandoff(unittest.TestCase):
             ruta = Path(temporal) / "osai-config.yaml"
             ruta.write_text(contenido, encoding="utf-8")
             return cargar_handoff_ttl(ruta)
+
+    def test_carga_presentacion_cliente_resuelve_variables(self):
+        contenido = (
+            "presentacion:\n"
+            "  perfil_inicial: cliente\n"
+            "  url_inicial: https://www.opensupport.com.bo/r/OSai\n"
+            "  horas_recordar_presentacion: 24\n"
+            "  firma: \"-OSai✨\"\n"
+            "  nombre_agente: OSai\n"
+            "  empresa_cliente: \"Tecnología Andina\"\n"
+            "  empresa_desarrolladora: \"Open Support\"\n"
+            "  mensaje_inicial_cliente: \"Hola, soy <<AGENTE>>, el agente autónomo de <<CLIENTE>>, desarrollado por <<DESARROLLADOR>>.\"\n"
+            "  mensaje_inicial_open_support: \"Hola, soy <<AGENTE>>, el agente autónomo de <<DESARROLLADOR>>.\"\n"
+        )
+        with tempfile.TemporaryDirectory() as temporal:
+            ruta = Path(temporal) / "osai-config.yaml"
+            ruta.write_text(contenido, encoding="utf-8")
+            resultado = cargar_presentacion(ruta)
+        self.assertEqual(resultado["url"], "https://www.opensupport.com.bo/r/OSai")
+        self.assertEqual(resultado["horas_recordar_presentacion"], 24)
+        self.assertEqual(resultado["firma"], "-OSai✨")
+        self.assertEqual(resultado["nombre_agente"], "OSai")
+        self.assertEqual(
+            resultado["mensaje_inicial"],
+            "Hola, soy OSai, el agente autónomo de Tecnología Andina, desarrollado por Open Support.",
+        )
+
+    def _cargar_presentacion_ejemplo(self, cambios: dict[str, str]):
+        ruta_ejemplo = Path(__file__).resolve().parents[1] / "data" / "osai-config.yaml.example"
+        contenido = ruta_ejemplo.read_text(encoding="utf-8")
+        for anterior, nuevo in cambios.items():
+            self.assertEqual(contenido.count(anterior), 1)
+            contenido = contenido.replace(anterior, nuevo, 1)
+        with tempfile.TemporaryDirectory() as temporal:
+            ruta = Path(temporal) / "osai-config.yaml"
+            ruta.write_text(contenido, encoding="utf-8")
+            return cargar_presentacion(ruta)
+
+    def test_carga_mensaje_inicial_de_open_support(self):
+        resultado = self._cargar_presentacion_ejemplo({
+            "  perfil_inicial: cliente": "  perfil_inicial: open_support",
+        })
+        self.assertEqual(
+            resultado["mensaje_inicial"],
+            "Hola, soy OSai, el agente autónomo de Open Support.",
+        )
+
+    def test_rechaza_ventana_de_recuerdo_no_positiva(self):
+        with self.assertRaises(ConfiguracionInvalida):
+            self._cargar_presentacion_ejemplo({
+                "  horas_recordar_presentacion: 24": "  horas_recordar_presentacion: 0",
+            })
 
     def test_convierte_minutos_configurados_a_segundos(self):
         ttl = self._cargar(
