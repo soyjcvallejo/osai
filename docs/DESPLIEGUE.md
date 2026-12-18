@@ -336,6 +336,14 @@ intenta reconstruir un último mensaje que la versión anterior no registraba co
 No vaciar Redis ni borrar conversaciones como parte de esta migración.
 
 
+## Diagnóstico exclusivo de Zernio v2
+
+El diagnóstico de firmas no carga secretos del contrato antiguo ni calcula algoritmos
+alternativos. Con `DIAG_FIRMA=1` solo registra presencia de cabeceras Standard Webhooks,
+tamaño del cuerpo y motivo del rechazo; no vuelca secretos, firmas ni payloads.
+El prefijo `v1,` en `webhook-signature` pertenece al estándar de firma usado por la API v2
+y no debe retirarse. Las rutas `/v1` de Hermes y OpenRouter no son APIs de Zernio.
+
 ## Indicador nativo de escritura (Zernio v2)
 
 `escritura` en `data/osai-config.yaml` controla el indicador de WhatsApp:

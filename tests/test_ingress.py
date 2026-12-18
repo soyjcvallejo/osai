@@ -71,6 +71,7 @@ class TestFormatoCliente(unittest.IsolatedAsyncioTestCase):
     async def test_presentacion_firma_reintento_y_saludo_del_modelo(self):
         mensajes = []
         def recibir(req):
+            self.assertEqual(req.url.path, "/v2/messages")
             mensajes.append(json.loads(req.content)["message"])
             return httpx.Response(200)
         from unittest.mock import MagicMock
@@ -824,6 +825,36 @@ class PruebasSaludoPorInactividad(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(httpx.HTTPStatusError):
                 await main._send_to_zernio(cliente, "chat-fallido", "Respuesta.", "fallido")
         self.assertIsNone(self.redis.get("osai:presentacion:chat-fallido"))
+
+
+
+
+class PruebasSoloZernioV2(unittest.TestCase):
+    def test_modulo_no_carga_secreto_legacy(self):
+        self.assertFalse(hasattr(main, "ZERNIO_V1_SECRET"))
+
+    def test_diagnostico_no_calcula_firma_legacy(self):
+        with patch.object(main.hmac, "new", side_effect=AssertionError("No calcular HMAC legacy")):
+            with self.assertLogs("osai.ingress", level="ERROR"):
+                main._diag_cabeceras(b"{}", {"x-zernio-signature": "firma-antigua-ficticia"})
+
+    def test_diagnostico_no_prueba_algoritmos_alternativos(self):
+        with patch.object(main.hmac, "new", side_effect=AssertionError("No probar variantes de firma")):
+            with self.assertLogs("osai.ingress", level="ERROR"):
+                main._diagnostico(b"{}", {}, "evt-diag", "123", "firma-ficticia", "firma inválida")
+
+    def test_firma_legacy_no_autoriza_webhook(self):
+        firma = hmac.new(b"clave-antigua-ficticia", b"{}", hashlib.sha256).hexdigest()
+        self.assertFalse(main._firma_valida(b"{}", {"x-zernio-signature": firma}))
+
+    def test_firma_standard_v2_conserva_prefijo_v1(self):
+        raw = b"{}"
+        timestamp = str(int(main.time.time()))
+        firma = _firmar(raw, "evt-v2-only", timestamp, secreto=main.ZERNIO_V2_SECRET)
+        self.assertTrue(firma.startswith("v1,"))
+        self.assertTrue(main._firma_valida(raw, {"webhook-id": "evt-v2-only",
+                                                "webhook-timestamp": timestamp,
+                                                "webhook-signature": firma}))
 
 
 if __name__ == "__main__":

@@ -162,9 +162,6 @@ elif not ZERNIO_V2_SECRET.startswith("whsec_"):
     # TODAS las entregas devolvían 401 sin ninguna pista de por qué.
     log.error("ZERNIO_V2_SECRET no empieza por `whsec_` (¿falta la `c`?): la firma NO validará")
 
-# Secreto de la versión 1 (antigua). Solo se usa si se activa el diagnóstico manual.
-ZERNIO_V1_SECRET = os.environ.get("ZERNIO_WEBHOOK_SECRET", "")
-
 # Clave de la API de Zernio, para poder ENVIAR mensajes (responder al cliente).
 # Si falta, el programa no arranca: sin ella no puede contestar a nadie, así que es
 # mejor fallar de inmediato y que se note, en lugar de arrancar medio roto.
@@ -188,11 +185,9 @@ POLL_INTERVAL = float(os.getenv("RUN_POLL_INTERVAL_SECONDS", "1.5"))  # cada cu�
 V2_MAX_SKEW = int(os.getenv("V2_MAX_TIMESTAMP_SKEW_SECONDS", "300"))
 
 # ── Interruptor del diagnóstico ──────────────────────────────────────────────
-# Cuando Zernio cambió su forma de firmar (de la v1 a la v2), hicieron falta unas
-# funciones que volcaban mucha información para averiguar qué estábamos haciendo mal.
-# Ya no hacen falta y ensucian el registro con avisos rojos, así que están APAGADAS
-# por defecto. Si algún día vuelve a fallar la firma, se enciende con DIAG_FIRMA=1 y
-# se ven todos los detalles. Mientras esté apagado, no molestan a nadie.
+# Diagnóstico opcional y exclusivo de Standard Webhooks v2. Solo informa presencia
+# de cabeceras, tamaño y motivo de rechazo; no registra payloads, secretos ni firmas.
+# Está apagado por defecto. No acepta ni intenta validar contratos antiguos.
 DIAG_FIRMA = os.getenv("DIAG_FIRMA", "").strip().lower() in ("1", "true", "yes", "si", "sí")
 
 
@@ -508,57 +503,22 @@ def _dueno_humano(session_key: str, ahora: float | None = None) -> bool:
 
 
 def _diag_cabeceras(raw: bytes, headers: Mapping[str, str]) -> None:
-    """[Solo con DIAG_FIRMA=1] Vuelca los datos de cabecera cuando no llegan los esperados.
-
-    Sirve para averiguar qué está mandando Zernio cuando no reconocemos su formato.
-    Los nombres de cabecera con posibles credenciales (Authorization, Cookie, X-Api-Key)
-    NO se muestran, y los valores largos se recortan.
-    """
-    seguras = {
-        k: (v[:14] + "…" if len(v) > 14 else v)
-        for k, v in headers.items()
-        if k.lower() not in ("authorization", "cookie", "x-api-key")
-    }
-    log.error("DIAG faltan cabeceras Standard Webhooks. Recibidas: %s", seguras)
-    legado = headers.get("x-zernio-signature") or headers.get("X-Zernio-Signature")
-    if legado:
-        esperado = hmac.new(ZERNIO_V1_SECRET.encode(), raw, hashlib.sha256).hexdigest()
-        log.error("DIAG trae X-Zernio-Signature (contrato v1). ¿coincide con el secreto v1 guardado? %s",
-                  hmac.compare_digest(esperado, legado.strip().lower()))
-    else:
-        log.error("DIAG tampoco trae X-Zernio-Signature: no se reconoce ningún contrato conocido")
+    """[DIAG_FIRMA] Informa presencia de cabeceras v2, sin valores ni firmas."""
+    requeridas = ("webhook-id", "webhook-timestamp", "webhook-signature")
+    presentes = {nombre: bool(headers.get(nombre)) for nombre in requeridas}
+    log.error("DIAG requiere Standard Webhooks v2 | cabeceras presentes=%s | bytes=%d",
+              presentes, len(raw))
 
 
 def _diagnostico(raw: bytes, headers: Mapping[str, str], event_id: str, timestamp: str,
                  signatures: str, motivo: str) -> None:
-    """[Solo con DIAG_FIRMA=1] Prueba varias formas de calcular la firma y dice cuál encaja.
+    """[DIAG_FIRMA] Contexto de un rechazo v2; no prueba algoritmos alternativos.
 
-    Cuando la firma no cuadra, esto calcula la firma con las distintas combinaciones
-    posibles (clave en texto o en binario, con o sin la parte del identificador) y
-    compara. Así se ve de un vistazo qué está usando Zernio en realidad.
+    La validación usa exclusivamente el algoritmo canónico de `_firma_valida`.
+    Nunca registrar el cuerpo, el secreto, las firmas ni valores de cabeceras.
     """
-    sin_prefijo = ZERNIO_V2_SECRET.removeprefix("whsec_")
-    try:
-        clave_b64 = base64.b64decode(sin_prefijo)
-    except Exception:  # noqa: BLE001
-        clave_b64 = None
-
-    contenido = f"{event_id}.{timestamp}.".encode() + raw
-    candidatos: list[tuple[str, bytes]] = []
-    if clave_b64 is not None:
-        candidatos.append(("b64(tras prefijo) · id.ts.body", hmac.new(clave_b64, contenido, hashlib.sha256).digest()))
-        candidatos.append(("b64(tras prefijo) · body", hmac.new(clave_b64, raw, hashlib.sha256).digest()))
-    candidatos.append(("texto crudo · id.ts.body", hmac.new(sin_prefijo.encode(), contenido, hashlib.sha256).digest()))
-    candidatos.append(("texto crudo · body", hmac.new(sin_prefijo.encode(), raw, hashlib.sha256).digest()))
-
-    recibidas = [p.strip() for p in signatures.split()]
-    log.error("DIAG [%s] ua=%r ct=%s len=%d id=%s ts=%s",
-              motivo, headers.get("user-agent"), headers.get("content-type"), len(raw), event_id, timestamp)
-    for etiqueta, mac in candidatos:
-        b64 = "v1," + base64.b64encode(mac).decode()
-        coincide = any(hmac.compare_digest(b64, r) or hmac.compare_digest(mac.hex(), r.split(",")[-1])
-                       for r in recibidas)
-        log.error("DIAG   %-30s %s", etiqueta, "*** COINCIDE ***" if coincide else f"no  ({b64[:24]}…)")
+    log.error("DIAG rechazo de firma Standard Webhooks v2 | motivo=%s | bytes=%d",
+              motivo, len(raw))
 
 
 def _firma_valida(raw: bytes, headers: Mapping[str, str]) -> bool:
