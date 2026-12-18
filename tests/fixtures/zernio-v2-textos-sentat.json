@@ -1,0 +1,89 @@
+{
+  "descripcion": "Caso anonimizado basado en la prueba real: estructura v2 y sentAt observados, intervalos de recepción 1.974s y 4.386s; identidades e IDs ficticios.",
+  "entradas": [
+    {
+      "redis_id": "1000000-0",
+      "webhook": {
+        "id": "evt-sentat-1",
+        "type": "message.received",
+        "apiVersion": 2,
+        "data": {
+          "object": {
+            "id": "mensaje-1",
+            "accountId": "cuenta-prueba",
+            "platform": "whatsapp",
+            "direction": "incoming",
+            "message": "Buenas tardes, busco una central telefónica.",
+            "conversationId": "conversacion-prueba",
+            "senderId": "remitente-prueba",
+            "senderName": "Contacto de prueba",
+            "createdAt": "2026-12-18T20:51:25.000Z",
+            "sentAt": "2026-12-18T20:51:25.000Z",
+            "sentVia": null,
+            "attachments": [],
+            "isEdited": false,
+            "editCount": 0,
+            "isDeleted": false
+          },
+          "metadata": {}
+        }
+      }
+    },
+    {
+      "redis_id": "1001974-0",
+      "webhook": {
+        "id": "evt-sentat-2",
+        "type": "message.received",
+        "apiVersion": 2,
+        "data": {
+          "object": {
+            "id": "mensaje-2",
+            "accountId": "cuenta-prueba",
+            "platform": "whatsapp",
+            "direction": "incoming",
+            "message": "Para una oficina de 15 personas.",
+            "conversationId": "conversacion-prueba",
+            "senderId": "remitente-prueba",
+            "senderName": "Contacto de prueba",
+            "createdAt": "2026-12-18T20:51:27.000Z",
+            "sentAt": "2026-12-18T20:51:27.000Z",
+            "sentVia": null,
+            "attachments": [],
+            "isEdited": false,
+            "editCount": 0,
+            "isDeleted": false
+          },
+          "metadata": {}
+        }
+      }
+    },
+    {
+      "redis_id": "1006360-0",
+      "webhook": {
+        "id": "evt-sentat-3",
+        "type": "message.received",
+        "apiVersion": 2,
+        "data": {
+          "object": {
+            "id": "mensaje-3",
+            "accountId": "cuenta-prueba",
+            "platform": "whatsapp",
+            "direction": "incoming",
+            "message": "ya tenemos telefonos ip",
+            "conversationId": "conversacion-prueba",
+            "senderId": "remitente-prueba",
+            "senderName": "Contacto de prueba",
+            "createdAt": "2026-12-18T20:51:31.000Z",
+            "sentAt": "2026-12-18T20:51:31.000Z",
+            "sentVia": null,
+            "attachments": [],
+            "isEdited": false,
+            "editCount": 0,
+            "isDeleted": false
+          },
+          "metadata": {}
+        }
+      }
+    }
+  ]
+}

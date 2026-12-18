@@ -56,3 +56,31 @@ class PruebasCompatibilidad(unittest.TestCase):
                     **contexto}}}, {"webhook-id": "evento"})
                 self.assertIsNotNone(evento.contexto_agrupacion)
                 self.assertFalse(Agrupador.compatible(evento, evento))
+
+    def test_sentat_del_caso_real_no_impide_agrupar_textos(self):
+        import json
+        from pathlib import Path
+        fixture = json.loads((Path(__file__).parent / "fixtures" /
+                              "zernio-v2-textos-sentat.json").read_text())
+        eventos = [main._normalize(e["webhook"], {"webhook-id": e["webhook"]["id"]})
+                   for e in fixture["entradas"]]
+        for evento in eventos:
+            with self.subTest(event_id=evento.event_id):
+                self.assertIsNone(evento.contexto_agrupacion)
+        self.assertTrue(Agrupador.compatible(eventos[0], eventos[1]))
+
+    def test_sentat_no_oculta_citas_adjuntos_o_contexto_desconocido(self):
+        import copy
+        import json
+        from pathlib import Path
+        fixture = json.loads((Path(__file__).parent / "fixtures" /
+                              "zernio-v2-textos-sentat.json").read_text())
+        for extra in ({"replyTo": {"messageId": "citado"}},
+                      {"attachments": [{"type": "image", "id": "imagen"}]},
+                      {"campo_futuro": False}, {"isEdited": True}):
+            with self.subTest(extra=extra):
+                payload = copy.deepcopy(fixture["entradas"][0]["webhook"])
+                payload["data"]["object"].update(extra)
+                evento = main._normalize(payload, {"webhook-id": payload["id"]})
+                self.assertIsNotNone(evento.contexto_agrupacion)
+                self.assertFalse(Agrupador.compatible(evento, evento))

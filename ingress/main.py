@@ -653,7 +653,7 @@ def _contexto_no_modelado(objeto: dict, metadata: dict) -> dict | None:
     la agrupación para ese mensaje, pero NO impide atenderlo por el camino previo.
     """
     conocidos = {"id", "platform", "direction", "message", "conversationId", "senderId",
-                 "senderName", "senderPhoneNumber", "accountId", "createdAt", "updatedAt"}
+                 "senderName", "senderPhoneNumber", "accountId", "createdAt", "updatedAt", "sentAt"}
     adicionales = {clave: valor for clave, valor in objeto.items()
                    if clave not in conocidos and valor not in (None, [], {}, "")}
     # Los indicadores explícitamente inactivos del Message v2 no son contexto.

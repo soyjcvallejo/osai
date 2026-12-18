@@ -501,3 +501,27 @@ asyncio.run(ejecutar())
         self.assertEqual(encargos[0].content, encargos[1].content)
         self.assertEqual(envios[0].content, envios[1].content)
         self.assertEqual(self.primero()[0], "1020-0")
+
+    async def test_webhooks_v2_sentat_respetan_los_intervalos_del_caso_real(self):
+        from pathlib import Path
+        fixture = json.loads((Path(__file__).parent / "fixtures" /
+                              "zernio-v2-textos-sentat.json").read_text())
+        self.ajustes.update(segundos_silencio=2, segundos_maximos=10)
+        for entrada in fixture["entradas"]:
+            payload = entrada["webhook"]
+            evento = main._normalize(payload, {"webhook-id": payload["id"]})
+            self.r.xadd(self.cola, {"evento": json.dumps(asdict(evento))}, id=entrada["redis_id"])
+        procesar = AsyncMock()
+        with self.parches_worker(), patch.object(main, "procesar_evento", procesar):
+            await worker.atender(self.r, *self.primero())
+            # Los dos primeros deben compartir turno; el tercero supera la pausa.
+            self.assertEqual(procesar.await_count, 1)
+            textos = [e["webhook"]["data"]["object"]["message"] for e in fixture["entradas"]]
+            self.assertEqual(procesar.await_args.args[0].text, "\n\n".join(textos[:2]))
+            self.assertTrue(procesar.await_args.args[0].event_id.startswith("lote:"))
+            await worker.atender(self.r, *self.primero())
+        self.assertEqual(procesar.await_count, 2)
+        self.assertEqual(procesar.await_args.args[0].text, textos[2])
+        self.assertEqual(procesar.await_args.args[0].event_id, fixture["entradas"][2]["webhook"]["id"])
+        self.assertEqual(self.r.xpending(self.cola, self.grupo)["pending"], 0)
+        self.assertIsNone(self.agrupador().recuperar())

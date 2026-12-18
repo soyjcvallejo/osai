@@ -164,3 +164,20 @@ separación de contactos/controles, pendientes múltiples, copia tras recorte, e
 de fallidos y cuerpos HTTP/idempotencia tras un 503. HTTP es simulado: no se llama
 al modelo, Zernio ni Telegram reales. Los errores simulados aparecen en el registro
 de pruebas y son esperados; el resultado de unittest debe ser OK.
+
+### Timestamps de Zernio v2 y regresión de `sentAt`
+
+`data.object.sentAt` es metadata temporal documentada del mensaje, como
+`createdAt` y `updatedAt`: no es una cita ni un adjunto y no debe desactivar
+la agrupación. Los límites del lote siguen basándose en la **recepción en
+Redis**, no en `sentAt`; reconocer este campo no modifica el silencio ni el máximo.
+Los campos semánticos desconocidos y las citas, adjuntos o ediciones activas
+siguen impidiendo mezclar mensajes.
+
+La fixture `tests/fixtures/zernio-v2-textos-sentat.json` reconstruye un caso
+anonimizado a partir de la forma observada y los intervalos de recepción de una
+prueba real, con identidades e IDs ficticios; no es un volcado del cliente.
+La regresión atraviesa normalización → Redis real aislado → worker y comprueba
+que, con 2s de silencio y 10s de máximo, se unen los mensajes separados por
+1.974s, pero el tercero, recibido 4.386s después, se procesa aparte. También
+verifica que añadir `sentAt` no anule la protección ante citas y adjuntos.
