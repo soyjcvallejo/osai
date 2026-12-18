@@ -121,3 +121,22 @@ def cargar_presentacion(ruta: str | Path | None = None) -> Presentacion:
         "mensaje_inicial": plantilla,
         "dias_inactividad_para_saludar": dias,
     }
+
+
+def cargar_escritura(ruta: str | Path | None = None) -> dict:
+    """Ajustes del indicador nativo; ausente equivale a desactivado."""
+    seccion = _cargar_documento(ruta).get("escritura", {})
+    if not isinstance(seccion, dict):
+        raise ConfiguracionInvalida("escritura debe ser un objeto")
+    habilitado = seccion.get("habilitado", False)
+    numeros = seccion.get("numeros_prueba", [])
+    intervalo = seccion.get("segundos_renovacion", 10)
+    if not isinstance(habilitado, bool):
+        raise ConfiguracionInvalida("escritura.habilitado debe ser true o false")
+    if not isinstance(numeros, list) or any(
+        not isinstance(n, str) or not re.fullmatch(r"[0-9]{8,15}", n) for n in numeros
+    ):
+        raise ConfiguracionInvalida("escritura.numeros_prueba debe ser una lista de teléfonos entre comillas, solo dígitos con código de país")
+    if isinstance(intervalo, bool) or not isinstance(intervalo, int) or not 5 <= intervalo <= 60:
+        raise ConfiguracionInvalida("escritura.segundos_renovacion debe ser un entero entre 5 y 60")
+    return {"habilitado": habilitado, "numeros_prueba": numeros, "segundos_renovacion": intervalo}

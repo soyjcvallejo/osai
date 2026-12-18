@@ -34,3 +34,14 @@ presentacion:
   # Para escribir un signo $ literal en el mensaje, utiliza $$.
   mensaje_inicial_cliente: "Hola, soy $nombre_agente, el agente autónomo de $empresa_cliente, desarrollado por $empresa_desarrolladora."
   mensaje_inicial_open_support: "Hola, soy $nombre_agente, el agente autónomo de $empresa_desarrolladora."
+
+
+escritura:
+  # Indicador nativo de WhatsApp vía Zernio v2. También marca el entrante como leído.
+  habilitado: false
+  # Lista de teléfonos sin +, entre comillas. [] habilita para todos si habilitado=true.
+  # En producción se restringe inicialmente al teléfono privado de pruebas.
+  numeros_prueba: []
+  # Frecuencia operativa elegida; NO es un TTL o límite garantizado por Zernio v2.
+  # Se detiene antes de enviar; false, errores o handoff detienen la renovación.
+  segundos_renovacion: 10

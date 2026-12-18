@@ -107,13 +107,15 @@ import re           # para pequeñas manipulaciones de texto
 import time         # para saber la hora actual
 import unicodedata  # para normalizar órdenes sin importar tildes o mayúsculas
 import uuid         # para generar identificadores únicos cuando haga falta
+from contextlib import asynccontextmanager, suppress
+from urllib.parse import quote
 from dataclasses import asdict, dataclass   # para definir "moldes" de datos
 from typing import Any, Mapping             # solo para anotaciones de tipos
 
 import httpx                                    # cliente HTTP: para llamar a otros servicios
 from fastapi import BackgroundTasks, FastAPI, Request, Response   # el servidor web
 from logutil import configurar, turno           # nuestro registro con seguimiento por turno
-from config import cargar_handoff_ttl, cargar_presentacion  # ajustes operativos propios de OSai
+from config import cargar_handoff_ttl, cargar_presentacion, cargar_escritura  # ajustes operativos propios de OSai
 
 
 # Prepara el registro de actividad (los "logs"). A partir de aquí, cada línea que se
@@ -224,6 +226,7 @@ COLA_MAXLEN = int(os.getenv("COLA_MAXLEN", "10000"))
 # conversación vuelve sola al agente (red de seguridad). La plantilla usa 120 min.
 HANDOFF_TTL = cargar_handoff_ttl()
 PRESENTACION = cargar_presentacion()
+ESCRITURA = cargar_escritura()
 if "HANDOFF_TTL_SECONDS" in os.environ:
     log.warning(
         "HANDOFF_TTL_SECONDS ya no se usa; configura handoff.minutos_sin_respuesta_humana "
@@ -1050,6 +1053,63 @@ def encolar(evt: Evento) -> bool:
 # ═══════════════════════════════════════════════════════════════════════════════
 
 
+async def _activar_escritura(client: httpx.AsyncClient, evt: Evento) -> bool:
+    """Zernio v2: HTTP 200 no basta; `sent` debe ser true. No impide responder."""
+    try:
+        response = await client.post(
+            ZERNIO_API_BASE + "/conversations/" + quote(evt.conversation_id, safe="") + "/typing-indicators",
+            headers={"Authorization": f"Bearer {ZERNIO_KEY}"},
+            timeout=3.0,
+        )
+        response.raise_for_status()
+        aceptado = response.json().get("sent") is True
+        if aceptado:
+            log.info("typing aceptado por Zernio v2 | evento=%s", evt.event_id)
+        else:
+            log.warning("typing no confirmado por Zernio v2 | evento=%s", evt.event_id)
+        return aceptado
+    except Exception as exc:
+        # Registrar solo la clase del error, no payloads ni credenciales del canal.
+        log.warning("typing no disponible (%s) | evento=%s", type(exc).__name__, evt.event_id)
+        return False
+
+
+async def _renovar_escritura(client: httpx.AsyncClient, evt: Evento) -> None:
+    """Renovación de mejor esfuerzo, no una promesa de duración visual de WhatsApp."""
+    while True:
+        await asyncio.sleep(ESCRITURA["segundos_renovacion"])
+        if _dueno_humano(evt.session_key):
+            return
+        if not await _activar_escritura(client, evt):
+            return
+
+
+@asynccontextmanager
+async def _indicador_escritura(client: httpx.AsyncClient, evt: Evento):
+    """Cancela y espera toda renovación antes de entregar la respuesta al envío.
+
+    No existe un apagado explícito documentado en v2: no se inventa un DELETE.
+    La plataforma retira el indicador. El task solo vive durante el turno actual.
+    """
+    permitido = (
+        ESCRITURA["habilitado"] and evt.plataforma == "whatsapp"
+        and evt.conversation_id and not evt.standby
+        and (not ESCRITURA["numeros_prueba"] or evt.identidad in ESCRITURA["numeros_prueba"])
+    )
+    tarea = None
+    if permitido and not _dueno_humano(evt.session_key):
+        if await _activar_escritura(client, evt):
+            tarea = asyncio.create_task(_renovar_escritura(client, evt))
+    try:
+        yield
+    finally:
+        if tarea is not None:
+            tarea.cancel()
+            with suppress(asyncio.CancelledError):
+                await tarea
+            log.info("typing: renovaciones detenidas antes del envío | evento=%s", evt.event_id)
+
+
 async def procesar_evento(evt: Evento) -> None:
     """Corre el turno completo: preguntar al agente, titular y responder al cliente.
 
@@ -1083,8 +1143,16 @@ async def procesar_evento(evt: Evento) -> None:
         log.info("procesando turno | %s | %s", evt.titulo, evt.session_key)
 
         async with httpx.AsyncClient(timeout=timeout) as client:
-            session_id, reply = await _run_agent(client, evt.text.strip(), evt.session_key,
-                                                 evt.event_id)
+            # No encender ni responder un trabajo que quedó en cola antes del handoff.
+            if evt.standby or _dueno_humano(evt.session_key):
+                return
+            async with _indicador_escritura(client, evt):
+                session_id, reply = await _run_agent(client, evt.text.strip(), evt.session_key,
+                                                     evt.event_id)
+            # Si un humano respondió mientras el modelo pensaba, no pisar su atención.
+            if _dueno_humano(evt.session_key):
+                log.info("turno sin envío: una persona tomó la conversación")
+                return
 
             # Título de la conversación: solo la primera vez. La marca dura para
             # siempre, así que si ya se tituló, esta comprobación devuelve False.

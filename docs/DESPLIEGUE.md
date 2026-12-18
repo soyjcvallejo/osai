@@ -334,3 +334,36 @@ mensaje entrante o saliente recibido antes de ese vencimiento las extiende a 14 
 Si la marca anterior ya venció, habrá un nuevo saludo en la siguiente respuesta. No se
 intenta reconstruir un último mensaje que la versión anterior no registraba como tal.
 No vaciar Redis ni borrar conversaciones como parte de esta migración.
+
+
+## Indicador nativo de escritura (Zernio v2)
+
+`escritura` en `data/osai-config.yaml` controla el indicador de WhatsApp:
+
+```yaml
+escritura:
+  habilitado: false
+  numeros_prueba: []
+  segundos_renovacion: 10
+```
+
+- `habilitado`: activa el indicador. Ausente significa `false`, para no cambiar instalaciones existentes.
+- `numeros_prueba`: teléfonos con código de país, sin `+`, entre comillas. Una lista no vacía restringe
+  la función a esos contactos; `[]` la permite para todos si está habilitada. No publicar teléfonos reales.
+- `segundos_renovacion`: intervalo operativo de 5 a 60 segundos; 10 es una elección de la aplicación,
+  **no** una duración ni una frecuencia garantizada por Zernio. La visibilidad continua se verifica en el teléfono.
+
+El worker activa el indicador cuando empieza a procesar un turno de WhatsApp, no mientras espera en cola.
+Usa exclusivamente `POST /v2/conversations/{conversationId}/typing-indicators`, sin cuerpo JSON,
+con timeout de 3 segundos y comprobación de `sent: true`. En WhatsApp también marca el entrante como leído.
+Un HTTP 200 con `sent: false`, error de red o rechazo detiene las renovaciones, sin impedir responder.
+
+La tarea de renovación se cancela y se espera antes de enviar la respuesta; también se limpia ante error
+ o cancelación del turno. No se envía un comando de apagado: Zernio v2 no documenta tal operación.
+No se garantiza que el indicador ya haya desaparecido visualmente antes de enviar. Tampoco se afirma
+un TTL tomado de documentación v1. Ante handoff se detiene la renovación; si un humano toma el chat
+mientras el modelo procesa, se omite su respuesta para no pisar la atención humana.
+
+Fuentes: https://docs.zernio.com/v2/conversations/create-typing-indicator
+ y https://zernio.com/openapi-v2.json . La prueba visual requiere un mensaje entrante real del contacto
+permitido. La respuesta `sent: true` confirma aceptación del proveedor, no lo que muestra su pantalla.

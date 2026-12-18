@@ -116,5 +116,31 @@ handoff:
                 cargar_handoff_ttl(ruta)
 
 
+
+
+class PruebasConfiguracionEscritura(unittest.TestCase):
+    def cargar(self, text):
+        from config import cargar_escritura
+        with tempfile.TemporaryDirectory() as temporal:
+            ruta = Path(temporal) / "osai-config.yaml"
+            ruta.write_text(text)
+            return cargar_escritura(ruta)
+
+    def test_desactivado_por_defecto_para_instalaciones_existentes(self):
+        self.assertFalse(self.cargar("version: 1")['habilitado'])
+
+    def test_carga_habilitado_y_numeros_de_prueba(self):
+        p = self.cargar('escritura:\n  habilitado: true\n  numeros_prueba: ["59100000001"]\n  segundos_renovacion: 10\n')
+        self.assertTrue(p['habilitado'])
+        self.assertEqual(p['numeros_prueba'], ['59100000001'])
+        self.assertEqual(p['segundos_renovacion'], 10)
+
+    def test_rechaza_configuracion_invalida(self):
+        for bloque in ['habilitado: "true"', 'segundos_renovacion: 0', 'segundos_renovacion: true',
+                       'numeros_prueba: [59100000001]', 'numeros_prueba: ["abc"]']:
+            with self.subTest(bloque=bloque), self.assertRaises(ConfiguracionInvalida):
+                self.cargar('escritura:\n  '+bloque+'\n')
+
+
 if __name__ == "__main__":
     unittest.main()
