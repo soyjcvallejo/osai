@@ -22,20 +22,20 @@ class PruebasConfiguracionHandoff(unittest.TestCase):
             "presentacion:\n"
             "  perfil_inicial: cliente\n"
             "  url_inicial: https://www.opensupport.com.bo/r/OSai\n"
-            "  horas_recordar_presentacion: 24\n"
+            "  dias_inactividad_para_saludar: 14\n"
             "  firma: \"-OSai✨\"\n"
             "  nombre_agente: OSai\n"
             "  empresa_cliente: \"Tecnología Andina\"\n"
             "  empresa_desarrolladora: \"Open Support\"\n"
-            "  mensaje_inicial_cliente: \"Hola, soy <<AGENTE>>, el agente autónomo de <<CLIENTE>>, desarrollado por <<DESARROLLADOR>>.\"\n"
-            "  mensaje_inicial_open_support: \"Hola, soy <<AGENTE>>, el agente autónomo de <<DESARROLLADOR>>.\"\n"
+            "  mensaje_inicial_cliente: \"Hola, soy $nombre_agente, el agente autónomo de $empresa_cliente, desarrollado por $empresa_desarrolladora.\"\n"
+            "  mensaje_inicial_open_support: \"Hola, soy $nombre_agente, el agente autónomo de $empresa_desarrolladora.\"\n"
         )
         with tempfile.TemporaryDirectory() as temporal:
             ruta = Path(temporal) / "osai-config.yaml"
             ruta.write_text(contenido, encoding="utf-8")
             resultado = cargar_presentacion(ruta)
         self.assertEqual(resultado["url"], "https://www.opensupport.com.bo/r/OSai")
-        self.assertEqual(resultado["horas_recordar_presentacion"], 24)
+        self.assertEqual(resultado["dias_inactividad_para_saludar"], 14)
         self.assertEqual(resultado["firma"], "-OSai✨")
         self.assertEqual(resultado["nombre_agente"], "OSai")
         self.assertEqual(
@@ -66,8 +66,24 @@ class PruebasConfiguracionHandoff(unittest.TestCase):
     def test_rechaza_ventana_de_recuerdo_no_positiva(self):
         with self.assertRaises(ConfiguracionInvalida):
             self._cargar_presentacion_ejemplo({
-                "  horas_recordar_presentacion: 24": "  horas_recordar_presentacion: 0",
+                "  dias_inactividad_para_saludar: 14": "  dias_inactividad_para_saludar: 0",
             })
+
+    def test_rechaza_variable_desconocida_en_plantilla(self):
+        with self.assertRaises(ConfiguracionInvalida):
+            self._cargar_presentacion_ejemplo({"de $empresa_cliente,": "de $emprsa_cliente,"})
+
+    def test_rechaza_sintaxis_de_variable_antigua(self):
+        with self.assertRaises(ConfiguracionInvalida):
+            self._cargar_presentacion_ejemplo({"de $empresa_cliente,": "de <<CLIENTE>>,"})
+
+    def test_doble_dolar_se_convierte_en_dolar_literal(self):
+        resultado = self._cargar_presentacion_ejemplo({"desarrollado por $empresa_desarrolladora.": "desarrollado por $empresa_desarrolladora. Costo $$5."})
+        self.assertTrue(resultado["mensaje_inicial"].endswith("Costo $5."))
+
+    def test_valores_con_dolar_no_se_interpretan_de_nuevo(self):
+        resultado = self._cargar_presentacion_ejemplo({'empresa_cliente: "Nombre de la empresa cliente"': 'empresa_cliente: "Comercial $nombre_agente"'})
+        self.assertIn("Comercial $nombre_agente", resultado["mensaje_inicial"])
 
     def test_convierte_minutos_configurados_a_segundos(self):
         ttl = self._cargar(

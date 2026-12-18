@@ -1,6 +1,7 @@
 """Carga y valida los ajustes propios de cada instalación de OSai."""
 
 from pathlib import Path
+from string import Template
 import os
 import re
 from typing import TypedDict
@@ -18,7 +19,7 @@ class Presentacion(TypedDict):
     firma: str
     nombre_agente: str
     mensaje_inicial: str
-    horas_recordar_presentacion: int
+    dias_inactividad_para_saludar: int
 
 
 def _cargar_documento(ruta: str | Path | None = None) -> dict:
@@ -75,10 +76,10 @@ def cargar_presentacion(ruta: str | Path | None = None) -> Presentacion:
     url = _texto_requerido(presentacion, "url_inicial", "presentacion.url_inicial")
     if not url.startswith("https://"):
         raise ConfiguracionInvalida("presentacion.url_inicial debe comenzar con https://")
-    horas = presentacion.get("horas_recordar_presentacion")
-    if isinstance(horas, bool) or not isinstance(horas, int) or horas <= 0:
+    dias = presentacion.get("dias_inactividad_para_saludar")
+    if isinstance(dias, bool) or not isinstance(dias, int) or dias <= 0:
         raise ConfiguracionInvalida(
-            "presentacion.horas_recordar_presentacion debe ser un entero mayor que cero"
+            "presentacion.dias_inactividad_para_saludar debe ser un entero mayor que cero"
         )
     firma = _texto_requerido(presentacion, "firma", "presentacion.firma")
     nombre = _texto_requerido(presentacion, "nombre_agente", "presentacion.nombre_agente")
@@ -94,16 +95,23 @@ def cargar_presentacion(ruta: str | Path | None = None) -> Presentacion:
     )
 
     plantilla = plantilla_cliente if perfil == "cliente" else plantilla_open_support
-    for variable, valor in (
-        ("<<AGENTE>>", nombre),
-        ("<<CLIENTE>>", cliente),
-        ("<<DESARROLLADOR>>", desarrollador),
-    ):
-        plantilla = plantilla.replace(variable, valor)
     if re.search(r"<<[^<>]+>>", plantilla):
         raise ConfiguracionInvalida(
-            "la plantilla del saludo conserva una variable sin resolver"
+            "usa variables con $ y el nombre de la clave YAML, no el formato <<...>>"
         )
+    # Sustitución única: un valor insertado no se interpreta como otra variable.
+    try:
+        plantilla = Template(plantilla).substitute(
+            nombre_agente=nombre,
+            empresa_cliente=cliente,
+            empresa_desarrolladora=desarrollador,
+        )
+    except (KeyError, ValueError) as exc:
+        raise ConfiguracionInvalida(
+            "la plantilla del saludo contiene una variable desconocida o inválida; "
+            "usa $nombre_agente, $empresa_cliente o $empresa_desarrolladora "
+            "y $$ para un signo $ literal"
+        ) from exc
 
     return {
         "perfil": perfil,
@@ -111,5 +119,5 @@ def cargar_presentacion(ruta: str | Path | None = None) -> Presentacion:
         "firma": firma,
         "nombre_agente": nombre,
         "mensaje_inicial": plantilla,
-        "horas_recordar_presentacion": horas,
+        "dias_inactividad_para_saludar": dias,
     }

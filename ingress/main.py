@@ -862,12 +862,27 @@ def _quitar_saludo_inicial(text: str) -> str:
     return cuerpo.strip()
 
 
+def _registrar_actividad_presentacion(conversation_id: str | None) -> None:
+    """Reinicia la inactividad sin crear marcas para contactos aún no saludados."""
+    if not conversation_id or _redis is None:
+        return
+    try:
+        # EXPIRE no crea la clave: si ya venció, el próximo envío llevará saludo.
+        _redis.expire(
+            f"osai:presentacion:{conversation_id}",
+            PRESENTACION["dias_inactividad_para_saludar"] * 24 * 3600,
+        )
+    except Exception:
+        # No perder un webhook ya deduplicado por un fallo en esta marca auxiliar.
+        log.warning("no se pudo actualizar la inactividad de presentación", exc_info=True)
+
+
 async def _send_to_zernio(client: httpx.AsyncClient, conversation_id: str, text: str,
                           idem_key: str) -> None:
     """Aplica enlace/saludo de apertura y firma en el último punto de envío al cliente.
 
-    El enlace y la presentación se muestran durante la ventana de recuerdo configurada;
-    vencida esa marca, pueden reaparecer. La firma se añade a cada mensaje. Centralizar
+    El enlace y la presentación se muestran por primera vez o después del plazo
+    configurado sin mensajes entrantes ni salientes. La firma se añade a cada mensaje. Centralizar
     este formato aquí cubre respuestas del modelo y mensajes fijos.
 
     `idem_key` viaja a Zernio como `Idempotency-Key`, para que un reintento del worker no
@@ -897,9 +912,11 @@ async def _send_to_zernio(client: httpx.AsyncClient, conversation_id: str, text:
         _redis.set(
             clave,
             idem_key,
-            ex=PRESENTACION["horas_recordar_presentacion"] * 3600,
+            ex=PRESENTACION["dias_inactividad_para_saludar"] * 24 * 3600,
             nx=True,
         )
+    else:
+        _registrar_actividad_presentacion(conversation_id)
 
 # ═══════════════════════════════════════════════════════════════════════════════
 #  SECCIÓN 7 — AVISAR A UNA PERSONA (derivación)
@@ -1127,6 +1144,8 @@ def _procesar_envio(payload: dict[str, Any], headers: Mapping[str, str]) -> Resp
     if not _marca(f"zernio:evt:{event_id}", DEDUPE_TTL):
         return Response(status_code=200)   # repetido: ya lo vimos
 
+    _registrar_actividad_presentacion(conv.get("id"))
+
     participante = (conv.get("participantId")
                     or conv.get("platformConversationId") or "").strip()
     # `wa:` es el prefijo fijo de las claves de sesión (ver `Evento.session_key`):
@@ -1209,6 +1228,10 @@ async def zernio_webhook(request: Request, background: BackgroundTasks) -> Respo
     if not _marca(f"zernio:evt:{evt.event_id}", DEDUPE_TTL):
         log.info("duplicado ignorado: %s", evt.event_id)
         return Response(status_code=200)
+
+    # Todo mensaje entrante cuenta como actividad, incluso sin texto o durante handoff.
+    if evt.direccion == "incoming":
+        _registrar_actividad_presentacion(evt.conversation_id)
 
     # Solo procesamos mensajes entrantes con texto. Primero guardamos los datos
     # temporales del contacto, porque un mensaje humano saliente puede no incluir el nombre.

@@ -11,13 +11,14 @@ handoff:
 
 presentacion:
   # Selecciona qué saludo de apertura usar: `cliente` o `open_support`.
-  # El enlace y el saludo se añaden al primer envío durante el plazo de recuerdo configurado.
+  # El enlace y el saludo se añaden en la primera respuesta o tras el plazo de inactividad.
   perfil_inicial: cliente
   url_inicial: "https://www.opensupport.com.bo/r/OSai"
 
-  # Redis recuerda que ya se presentó durante este plazo; al vencer, el saludo puede reaparecer.
-  # 24 horas conserva el comportamiento actual y se puede ajustar por instalación.
-  horas_recordar_presentacion: 24
+  # Saluda en la primera respuesta y después de 14 días sin mensajes entrantes ni salientes.
+  # Cada mensaje reinicia el plazo; no es una repetición periódica desde el último saludo.
+  # No envía nada al vencer: espera el siguiente mensaje. No borra el historial de la IA.
+  dias_inactividad_para_saludar: 14
 
   # La firma se añade una sola vez al final de cada respuesta de OSai.
   # No repitas este valor como firma fija en SOUL.md: el envío lo coloca el código.
@@ -28,7 +29,8 @@ presentacion:
   empresa_cliente: "Nombre de la empresa cliente"
   empresa_desarrolladora: "Open Support"
 
-  # Para cada cliente, <<CLIENTE>> se reemplaza por empresa_cliente.
-  # <<AGENTE>> y <<DESARROLLADOR>> se reemplazan por los valores de arriba.
-  mensaje_inicial_cliente: "Hola, soy <<AGENTE>>, el agente autónomo de <<CLIENTE>>, desarrollado por <<DESARROLLADOR>>."
-  mensaje_inicial_open_support: "Hola, soy <<AGENTE>>, el agente autónomo de <<DESARROLLADOR>>."
+  # Usa $ seguido del nombre exacto de la clave de identidad.
+  # Ejemplo: $empresa_cliente toma el valor de empresa_cliente.
+  # Para escribir un signo $ literal en el mensaje, utiliza $$.
+  mensaje_inicial_cliente: "Hola, soy $nombre_agente, el agente autónomo de $empresa_cliente, desarrollado por $empresa_desarrolladora."
+  mensaje_inicial_open_support: "Hola, soy $nombre_agente, el agente autónomo de $empresa_desarrolladora."

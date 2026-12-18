@@ -312,3 +312,25 @@ DIAG_FIRMA=1
 ```
 
 Eso vuelca toda la información de comparación de firmas. **Apágalo cuando termines.**
+
+
+## Migración de presentación: variables y saludo por inactividad
+
+Antes de reconstruir ingress y worker, respaldar el YAML operativo fuera del repositorio,
+con permisos restrictivos, y conservar su propietario y ACL al editarlo:
+
+- Cambiar `horas_recordar_presentacion` por `dias_inactividad_para_saludar: 14`.
+- En ambas plantillas, sustituir `<<AGENTE>>`, `<<CLIENTE>>` y `<<DESARROLLADOR>>`
+  por `$nombre_agente`, `$empresa_cliente` y `$empresa_desarrolladora`.
+- Mantener los valores de identidad y el resto de parámetros propios de la instalación.
+- Validar la carga del YAML con el UID 10001 usando el cargador nuevo antes del despliegue.
+
+El cargador rechaza variables desconocidas y el formato antiguo en el saludo seleccionado;
+no mantiene dos sintaxis activas. El YAML real no está en Git ni debe sobrescribirse con la plantilla.
+Los procesos cargan la configuración al arrancar, por lo que es necesario recrearlos.
+
+Las marcas de presentación existentes conservan inicialmente su TTL anterior; el primer
+mensaje entrante o saliente recibido antes de ese vencimiento las extiende a 14 días.
+Si la marca anterior ya venció, habrá un nuevo saludo en la siguiente respuesta. No se
+intenta reconstruir un último mensaje que la versión anterior no registraba como tal.
+No vaciar Redis ni borrar conversaciones como parte de esta migración.

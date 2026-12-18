@@ -433,6 +433,12 @@ class PruebasDeControlHandoff(unittest.TestCase):
         def get(self, key):
             return self.valores.get(key)
 
+        def expire(self, key, seconds):
+            if key not in self.valores:
+                return False
+            self.ttls[key] = seconds
+            return True
+
         def ttl(self, key):
             return self.ttls.get(key, -2)
 
@@ -708,6 +714,116 @@ class PruebasDeControlHandoff(unittest.TestCase):
         self.assertFalse(main._dueno_humano(una))
         self.assertTrue(main._dueno_humano(otra))
         self.assertEqual(main._listar_handoffs()[0]["session_key"], otra)
+
+
+
+
+class PruebasSaludoPorInactividad(unittest.IsolatedAsyncioTestCase):
+    class RedisConReloj(PruebasDeControlHandoff.RedisFalso):
+        def __init__(self):
+            super().__init__()
+            self.ahora = 0
+            self.vencimientos = {}
+
+        def get(self, key):
+            if key in self.vencimientos and self.ahora >= self.vencimientos[key]:
+                self.delete(key)
+            return super().get(key)
+
+        def set(self, key, value, ex=None, nx=False):
+            if nx and self.get(key) is not None:
+                return False
+            resultado = super().set(key, value, ex=ex, nx=False)
+            if ex is not None:
+                self.vencimientos[key] = self.ahora + ex
+            return resultado
+
+        def expire(self, key, seconds):
+            if self.get(key) is None:
+                return False
+            self.vencimientos[key] = self.ahora + seconds
+            return True
+
+    async def asyncSetUp(self):
+        self.redis = self.RedisConReloj()
+        self.parche = patch.object(main, "_redis", self.redis)
+        self.parche.start()
+        self.addCleanup(self.parche.stop)
+        self.mensajes = []
+        def recibir(req):
+            self.mensajes.append(json.loads(req.content)["message"])
+            return httpx.Response(200)
+        self.cliente = httpx.AsyncClient(transport=httpx.MockTransport(recibir))
+        self.addAsyncCleanup(self.cliente.aclose)
+        self.dia = 24 * 3600
+
+    async def enviar(self, evento, chat="chat-inactividad"):
+        await main._send_to_zernio(self.cliente, chat, "Respuesta de prueba.", evento)
+
+    def tiene_saludo(self, indice=-1):
+        return main.PRESENTACION["mensaje_inicial"] in self.mensajes[indice]
+
+    async def test_primer_mensaje_saluda_y_no_repite_antes_del_plazo(self):
+        await self.enviar("primero")
+        self.assertTrue(self.tiene_saludo())
+        self.redis.ahora += 13 * self.dia
+        await self.enviar("segundo")
+        self.assertFalse(self.tiene_saludo())
+
+    async def test_saluda_justo_al_cumplir_14_dias_sin_actividad(self):
+        await self.enviar("primero")
+        self.redis.ahora += 14 * self.dia
+        await self.enviar("vuelta")
+        self.assertTrue(self.tiene_saludo())
+
+    async def test_respuesta_saliente_reinicia_plazo_no_desde_el_saludo(self):
+        await self.enviar("primero")
+        self.redis.ahora += 13 * self.dia
+        await self.enviar("segundo")
+        self.redis.ahora += 2 * self.dia
+        await self.enviar("tercero")
+        self.assertFalse(self.tiene_saludo())
+
+    async def test_entrante_sin_texto_durante_handoff_reinicia_plazo(self):
+        await self.enviar("primero", "conv-de-prueba")
+        self.redis.ahora += 13 * self.dia
+        harness = PruebasDeControlHandoff()
+        respuesta = await harness._enviar_orden_zernio("", "evt-actividad-sin-texto", standby=True)
+        self.assertEqual(respuesta.status_code, 200)
+        self.redis.ahora += 2 * self.dia
+        await self.enviar("vuelta", "conv-de-prueba")
+        self.assertFalse(self.tiene_saludo())
+
+    async def test_salida_humana_reinicia_plazo(self):
+        await self.enviar("primero", "conversation-test")
+        self.redis.ahora += 13 * self.dia
+        harness = PruebasDeHandoff()
+        main._procesar_envio(harness._payload_sent("human"), harness._cabeceras("evt-actividad-humana"))
+        self.redis.ahora += 2 * self.dia
+        await self.enviar("vuelta", "conversation-test")
+        self.assertFalse(self.tiene_saludo())
+
+    async def test_actividad_tras_vencimiento_no_oculta_saludo_pendiente(self):
+        await self.enviar("primero")
+        self.redis.ahora += 14 * self.dia
+        main._registrar_actividad_presentacion("chat-inactividad")
+        await self.enviar("vuelta")
+        self.assertTrue(self.tiene_saludo())
+
+    async def test_reintento_conserva_mismo_cuerpo_y_no_afecta_otro_contacto(self):
+        await self.enviar("primero")
+        await self.enviar("primero")
+        self.assertEqual(self.mensajes[0], self.mensajes[1])
+        await self.enviar("otro", "chat-distinto")
+        self.assertTrue(self.tiene_saludo())
+
+    async def test_error_de_envio_no_marca_presentacion(self):
+        def fallar(req):
+            return httpx.Response(503)
+        async with httpx.AsyncClient(transport=httpx.MockTransport(fallar)) as cliente:
+            with self.assertRaises(httpx.HTTPStatusError):
+                await main._send_to_zernio(cliente, "chat-fallido", "Respuesta.", "fallido")
+        self.assertIsNone(self.redis.get("osai:presentacion:chat-fallido"))
 
 
 if __name__ == "__main__":
