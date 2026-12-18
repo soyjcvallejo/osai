@@ -10,6 +10,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 # Los dos servicios comparten esta imagen y solo cambian el `command` en el compose.
 COPY main.py .
 COPY worker.py .
+COPY agrupacion.py .
 COPY logutil.py .
 COPY config.py .
 

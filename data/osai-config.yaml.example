@@ -36,6 +36,16 @@ presentacion:
   mensaje_inicial_open_support: "Hola, soy $nombre_agente, el agente autónomo de $empresa_desarrolladora."
 
 
+# P1: agrupar textos ANTES de pedir una respuesta. Ausente equivale a false.
+# Activar requiere un solo worker; no interrumpe respuestas que ya estén generándose.
+agrupacion:
+  habilitado: false
+  # Pausa reiniciable desde la recepción del último texto compatible en Redis.
+  segundos_silencio: 2
+  # Tope desde el primer texto, incluso si el contacto sigue escribiendo.
+  # Ambos tiempos: números entre 0.05 y 60; máximo >= silencio. No usar .env/Hermes.
+  segundos_maximos: 10
+
 escritura:
   # Indicador nativo de WhatsApp vía Zernio v2. También marca el entrante como leído.
   habilitado: false

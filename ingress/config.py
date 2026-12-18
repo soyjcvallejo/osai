@@ -3,6 +3,7 @@
 from pathlib import Path
 from string import Template
 import os
+import math
 import re
 from typing import TypedDict
 
@@ -121,6 +122,26 @@ def cargar_presentacion(ruta: str | Path | None = None) -> Presentacion:
         "mensaje_inicial": plantilla,
         "dias_inactividad_para_saludar": dias,
     }
+
+
+def cargar_agrupacion(ruta: str | Path | None = None) -> dict:
+    """Pausa reiniciable de textos: ausente queda apagada para no migrar sin permiso."""
+    seccion = _cargar_documento(ruta).get("agrupacion", {})
+    if not isinstance(seccion, dict):
+        raise ConfiguracionInvalida("agrupacion debe ser un objeto")
+    habilitado = seccion.get("habilitado", False)
+    if not isinstance(habilitado, bool):
+        raise ConfiguracionInvalida("agrupacion.habilitado debe ser true o false")
+    resultado = {"habilitado": habilitado}
+    for clave, defecto in (("segundos_silencio", 2.0), ("segundos_maximos", 10.0)):
+        valor = seccion.get(clave, defecto)
+        if (isinstance(valor, bool) or not isinstance(valor, (int, float))
+                or not 0.05 <= valor <= 60 or not math.isfinite(valor)):
+            raise ConfiguracionInvalida(f"agrupacion.{clave} debe estar entre 0.05 y 60 segundos")
+        resultado[clave] = float(valor)
+    if resultado["segundos_maximos"] < resultado["segundos_silencio"]:
+        raise ConfiguracionInvalida("agrupacion.segundos_maximos debe ser >= segundos_silencio")
+    return resultado
 
 
 def cargar_escritura(ruta: str | Path | None = None) -> dict:

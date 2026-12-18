@@ -244,6 +244,24 @@ dónde se obtiene y por qué importa.
 
 ## Operación del día a día
 
+### Agrupar mensajes fragmentados (P1, activación explícita)
+
+En `data/osai-config.yaml`, `agrupacion.habilitado: true` permite esperar **2 segundos
+de silencio**, con **10 segundos de ventana máxima**, antes de llamar al modelo.
+Los tiempos son `segundos_silencio` y `segundos_maximos`, dentro de `agrupacion`;
+ambos admiten de 0.05 a 60 segundos y el máximo no puede ser menor que el silencio.
+La plantilla y los YAML antiguos quedan **desactivados** salvo activación explícita.
+
+Solo se agrupan textos consecutivos de la misma conversación, remitente y canal.
+Cada entrada original queda protegida en Redis, con su ID y orden. Las órdenes
+`humano`/`OSai` no se esconden en el lote. Contextos no modelados (citas, adjuntos
+u otros campos nuevos) se mantienen separados, sin añadir soporte para interpretarlos.
+
+**Límite: un único worker, no varias réplicas.** P1 no cancela ni actualiza una
+respuesta que ya esté generándose cuando llegan más mensajes: eso corresponde a P2.
+Diseño, recuperación, límites y pruebas aisladas en
+[`docs/AGRUPACION.md`](docs/AGRUPACION.md).
+
 ### Control del handoff
 
 El handoff dura **120 minutos por defecto**, configurables en `data/osai-config.yaml`:

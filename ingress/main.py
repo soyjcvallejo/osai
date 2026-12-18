@@ -608,6 +608,9 @@ class Evento:
     nombre: str | None       # el nombre que tiene puesto en WhatsApp, si lo hay
     telefono: str | None     # su número de teléfono
     standby: bool            # True si una persona del equipo ya está atendiendo
+    # Contexto opaco no interpretado (p. ej. una cita): impide mezclarlo con texto
+    # simple. No habilita lectura de adjuntos ni resolución de mensajes citados.
+    contexto_agrupacion: dict | None = None
 
     @property
     def session_key(self) -> str:
@@ -640,6 +643,29 @@ class Evento:
             # Ni nombre ni teléfono: al menos que se vea de quién es.
             partes.append(self.identidad)
         return " · ".join(partes)
+
+
+def _contexto_no_modelado(objeto: dict, metadata: dict) -> dict | None:
+    """Separa por defecto cualquier contexto que este ingreso aún no sabe interpretar.
+
+    Una lista estrecha de campos conocidos es más segura que adivinar los nombres
+    de todas las formas de citar/adjuntar de cada canal. Un campo nuevo desactiva
+    la agrupación para ese mensaje, pero NO impide atenderlo por el camino previo.
+    """
+    conocidos = {"id", "platform", "direction", "message", "conversationId", "senderId",
+                 "senderName", "senderPhoneNumber", "accountId", "createdAt", "updatedAt"}
+    adicionales = {clave: valor for clave, valor in objeto.items()
+                   if clave not in conocidos and valor not in (None, [], {}, "")}
+    # Los indicadores explícitamente inactivos del Message v2 no son contexto.
+    # Mantener el resto opaco: no confundir false con cadenas o futuros campos.
+    for clave in ("isEdited", "isDeleted", "isStoryMention", "noRenderableContent"):
+        if objeto.get(clave) is False:
+            adicionales.pop(clave, None)
+    if type(objeto.get("editCount")) is int and objeto["editCount"] == 0:
+        adicionales.pop("editCount", None)
+    metadatos = {clave: valor for clave, valor in metadata.items()
+                 if clave != "standby" and valor not in (None, [], {}, "")}
+    return {"objeto": adicionales, "metadata": metadatos} if adicionales or metadatos else None
 
 
 def _normalize(payload: dict[str, Any], headers: Mapping[str, str]) -> Evento:
@@ -684,6 +710,7 @@ def _normalize(payload: dict[str, Any], headers: Mapping[str, str]) -> Evento:
         nombre=nombre,
         telefono=telefono,
         standby=bool(meta.get("standby")),
+        contexto_agrupacion=_contexto_no_modelado(obj, meta),
     )
 
 

@@ -136,6 +136,11 @@ El worker está en un bucle. Cada vuelta:
 3. Espera hasta 5 segundos a que aparezca un mensaje nuevo.
 
 Cuando encuentra uno, le pide la respuesta al agente y la envía al cliente.
+Con P1 habilitado, antes forma un lote durable de textos consecutivos compatibles,
+con 2 segundos de silencio y máximo de 10 segundos por defecto. El manifiesto
+conserva todos los originales; no se confirma ninguno antes de terminar o guardar
+el lote entero en fallidos. Al arrancar recupera pendientes antes de leer nuevos.
+Esta ruta requiere **un solo worker**. Véase [Agrupación durable](AGRUPACION.md).
 
 ### Paso 6 — El agente piensa
 

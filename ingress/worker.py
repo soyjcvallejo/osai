@@ -74,6 +74,8 @@ import httpx                 # long polling y respuestas del bot privado
 import main as ingreso
 from logutil import configurar, turno
 from main import Evento, enviar_telegram
+from config import cargar_agrupacion
+from agrupacion import Agrupador
 
 configurar()
 log = logging.getLogger("osai.worker")
@@ -82,6 +84,8 @@ log = logging.getLogger("osai.worker")
 # ═══════════════════════════════════════════════════════════════════════════════
 #  CONFIGURACIÓN
 # ═══════════════════════════════════════════════════════════════════════════════
+
+AGRUPACION = cargar_agrupacion()
 
 COLA = ingreso.COLA                                          # la cola que leemos (misma que escribe el portero)
 FALLIDOS = os.getenv("COLA_FALLIDOS", COLA + ":fallidos")    # dónde apartamos lo que no se pudo
@@ -343,6 +347,11 @@ async def _a_fallidos(r: redis_lib.Redis, msg_id: str, campos: dict, motivo: str
     except Exception as exc:  # noqa: BLE001
         log.error("no se pudo mover %s a fallidos: %s", msg_id, exc)
 
+    await _avisar_fallidos(r, msg_id, campos, motivo)
+
+
+async def _avisar_fallidos(r: redis_lib.Redis, msg_id: str, campos: dict, motivo: str) -> None:
+    """Aviso común; el llamante ya dejó el trabajo duradero en fallidos."""
     # Paso 2: sacar los datos legibles para el aviso. Si el evento estuviera corrupto,
     # avisamos igual con lo poco que tengamos: quedarse callado sería peor.
     try:
@@ -369,6 +378,52 @@ async def _a_fallidos(r: redis_lib.Redis, msg_id: str, campos: dict, motivo: str
 
 
 async def atender(r: redis_lib.Redis, msg_id: str, campos: dict) -> None:
+    """Agrupa solo textos habilitados; las órdenes y entradas antiguas conservan su camino."""
+    try:
+        evento = Evento(**json.loads(campos.get("evento") or "{}"))
+    except (ValueError, TypeError):
+        evento = None
+    if (AGRUPACION["habilitado"] and evento and not int(campos.get("intentos") or 0)
+            and Agrupador.compatible(evento, evento)):
+        agrupador = Agrupador(r, COLA, GRUPO, CONSUMIDOR, AGRUPACION)
+        await _atender_lote(r, agrupador, msg_id, campos)
+        return
+    await _atender_individual(r, msg_id, campos)
+
+
+async def _atender_lote(r: redis_lib.Redis, agrupador: Agrupador,
+                        msg_id: str, campos: dict) -> None:
+    """Un reintento conserva originales e identidad; nunca se vuelve a abrir el lote."""
+    lote = await agrupador.preparar(msg_id, campos)
+    evento = Evento(**lote["evento"])
+    with turno(evento.event_id):
+        log.info("lote preparado | entradas=%s | eventos=%s",
+                 ",".join(m["id"] for m in lote["miembros"]),
+                 ",".join(json.loads(m["campos"]["evento"])["event_id"] for m in lote["miembros"]))
+        if lote["estado"] != "fallido":
+            try:
+                await ingreso.procesar_evento(evento)
+            except Exception as exc:
+                lote["intentos"] += 1
+                lote["motivo"] = f"{type(exc).__name__}: {exc}"[:400]
+                if lote["intentos"] >= MAX_INTENTOS:
+                    lote["estado"] = "fallido"
+                agrupador.guardar(lote)
+                log.exception("lote falló (%d/%d)", lote["intentos"], MAX_INTENTOS)
+                if lote["estado"] != "fallido":
+                    return
+        if lote["estado"] == "fallido":
+            # Si falla guardar en fallidos NO hay ACK; el manifiesto se recupera
+            # como terminal sin volver a gastar modelo ni recomponer sus miembros.
+            agrupador.confirmar(lote, FALLIDOS, FALLIDOS_MAXLEN)
+            await _avisar_fallidos(r, msg_id,
+                                  {"evento": json.dumps(lote["evento"], ensure_ascii=False)},
+                                  lote["motivo"])
+        else:
+            agrupador.confirmar(lote)
+
+
+async def _atender_individual(r: redis_lib.Redis, msg_id: str, campos: dict) -> None:
     """Hace un trabajo de principio a fin, y decide qué hacer si falla.
 
     `msg_id` es la etiqueta que Redis le puso al mensaje dentro de la cola.
@@ -428,34 +483,32 @@ async def atender(r: redis_lib.Redis, msg_id: str, campos: dict) -> None:
         log.info("turno hecho en %.1fs | %s", time.monotonic() - t0, evt.titulo)
 
 
-async def reclamar(r: redis_lib.Redis) -> int:
-    """Recupera trabajos que quedaron a medias porque un worker murió.
+async def reclamar(r: redis_lib.Redis, *, inmediato: bool = False) -> int:
+    """Retoma primero el manifiesto y luego UN pendiente por vuelta.
 
-    CÓMO FUNCIONA
-      Cuando este programa toma un mensaje de la cola, Redis lo marca como "entregado
-      y pendiente de confirmar". Si el programa muere antes de confirmarlo, el mensaje
-      se queda en ese limbo. La orden `XAUTOCLAIM` ("reclama automáticamente") busca
-      justo esos: mensajes pendientes desde hace más de `RECLAMO_MS` milisegundos.
+    Al arrancar se usa `inmediato=True`: solo existe un worker y no hay otro turno
+    legítimo cuyo trabajo podamos robar. Se vacían los pendientes antes de leer
+    nuevos, para no alterar su orden. Después se respeta RECLAMO_MS como antes.
 
-    LO QUE HAY QUE SABER
-      · El plazo es generoso a propósito (ver `RECLAMO_MS`): reclamar un trabajo que
-        solo iba lento lo haría dos veces, y eso cuesta dinero.
-      · Devuelve cuántos reclamó, solo para el registro.
-
-    LIMITACIÓN CONOCIDA
-      Los trabajos reclamados se procesan uno tras otro, y cada uno puede tardar hasta
-      RUN_TIMEOUT. Si hubiera diez atascados, este programa se pasaría un buen rato sin
-      leer mensajes nuevos. No se pierde nada (siguen en la cola y esperan su turno),
-      pero los clientes nuevos esperarían de más. Es aceptable porque reclamar es un
-      caso raro —solo pasa tras una caída— y porque solo hay un worker. Si algún día
-      hiciera falta, la solución es procesarlos en paralelo.
+    Sin manifiesto los pendientes se atienden individualmente: aunque no tengan
+    contador de intentos, otro proceso pudo haber creado su run o enviado texto.
+    Así preservan su event_id e idempotencia incluso al activar P1. Un manifiesto
+    existente, en cambio, siempre conserva y retoma su composición ya guardada.
     """
+    # El manifiesto manda incluso si se apagó la opción en YAML tras la caída.
+    # Solo se permite UN worker: al arrancar no hay otro turno legítimo en curso.
+    agrupador = Agrupador(r, COLA, GRUPO, CONSUMIDOR, AGRUPACION)
+    lote = agrupador.recuperar()
+    if lote:
+        primero = lote["miembros"][0]
+        await _atender_lote(r, agrupador, primero["id"], primero["campos"])
+        return 1
     try:
         # `asyncio.to_thread` ejecuta esto en un hilo aparte. Es necesario porque el
         # cliente de Redis es "bloqueante": si lo llamáramos directamente, congelaría
         # el programa entero mientras responde.
         _cursor, mensajes, _borrados = await asyncio.to_thread(
-            r.xautoclaim, COLA, GRUPO, CONSUMIDOR, RECLAMO_MS, start_id="0-0", count=10
+            r.xautoclaim, COLA, GRUPO, CONSUMIDOR, 0 if inmediato else RECLAMO_MS, start_id="0-0", count=1
         )
     except Exception as exc:  # noqa: BLE001
         log.warning("no se pudo reclamar pendientes: %s", exc)
@@ -466,8 +519,11 @@ async def reclamar(r: redis_lib.Redis) -> int:
         # Redis a veces devuelve entradas vacías (mensajes que ya no existen). Se saltan.
         if not campos:
             continue
-        log.warning("trabajo %s reclamado (pendiente más de %d s)", msg_id, RECLAMO_MS // 1000)
-        await atender(r, msg_id, campos)
+        log.warning("trabajo %s recuperado (%s)", msg_id,
+                    "arranque single-worker" if inmediato else f"pendiente más de {RECLAMO_MS // 1000} s")
+        # Sin manifiesto no sabemos si un proceso anterior ya creó el run o
+        # envió la respuesta. Nunca cambiar su identidad al fabricar un lote.
+        await _atender_individual(r, msg_id, campos)
         n += 1
     return n
 
@@ -513,6 +569,7 @@ async def bucle() -> None:
 
     log.info("worker %s escuchando en %s (grupo %s)", CONSUMIDOR, COLA, GRUPO)
     control_telegram = asyncio.create_task(_sondear_telegram_control(r, parar))
+    recuperando = True  # no hay otro worker permitido: primero vaciar sus pendientes
 
     while not parar.is_set():
         # 1) Decir que seguimos vivos. La nota caduca sola a los 45 s, así que si este
@@ -520,7 +577,12 @@ async def bucle() -> None:
         r.set(CLAVE_LATIDO, str(int(time.time())), ex=LATIDO_TTL)
 
         # 2) ¿Hay trabajos abandonados de algún worker que murió?
-        await reclamar(r)
+        if await reclamar(r, inmediato=recuperando):
+            # No intercalar entradas nuevas entre pendientes anteriores. Si hubo
+            # fallo, el siguiente intento usa el mismo manifiesto y contador.
+            await asyncio.sleep(.1)
+            continue
+        recuperando = False
 
         # 3) Esperar a que llegue uno nuevo. Pedimos de uno en uno para no acaparar.
         #    `">"` significa "los que no me hayan entregado nunca todavía".
